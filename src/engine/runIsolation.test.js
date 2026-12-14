@@ -62,6 +62,39 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+const flushAsyncWork = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+
+function makeTornadoRuntime(scene, init = async () => {}) {
+  const instances = [];
+  return {
+    instances,
+    async init() { await init(); return this; },
+    spawnTornado(x = 0, y = 0, z = 0) {
+      const object3D = new THREE.Group();
+      object3D.position.set(x, y, z);
+      scene.add(object3D);
+      const instance = {
+        object3D,
+        config: { rotationDirection: 1 },
+        state: 'SUSTAINED',
+        phaseTime: 0,
+        stop() { this.state = 'DESTABILIZING'; },
+        stopImmediate() { this.state = 'FINISHED'; scene.remove(object3D); },
+        pause() {},
+        resume() {},
+        setPosition(px, py, pz) { object3D.position.set(px, py, pz); },
+        isFinished() { return this.state === 'FINISHED'; },
+        dispose() { scene.remove(object3D); },
+      };
+      instances.push(instance);
+      return instance;
+    },
+    update() {},
+    stopAllImmediate() { for (const instance of instances) instance.stopImmediate(); },
+    dispose() { this.stopAllImmediate(); },
+  };
+}
+
 async function harness(t) {
   const saved = { document: globalThis.document, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame };
   globalThis.document = Object.assign(new EventTarget(), { createElement: () => new Element(), pointerLockElement: null });
@@ -356,44 +389,79 @@ test('Stop keeps ownership, waits and keyboard behavior unchanged', async t => {
   assert.equal(h.engine.userMeshes.length, 1);
 });
 
-for (const method of ['playEmberExplosion', 'createTyphoon']) {
-  for (const phase of ['textures', 'construction']) {
-    for (const action of ['Run', 'Reset', 'Clear']) {
-      test(`${method}: ${action} invalidates pending ${phase} (E)`, async t => {
-        const h = await harness(t);
-        const gate = deferred();
-        const started = deferred();
-        let built = 0;
-        let effect;
-        const build = async staging => {
-          built++;
-          effect = { object3D: new THREE.Group(), disposed: false, on() {},
-            dispose() { this.disposed = true; this.object3D.removeFromParent(); } };
-          staging.add(effect.object3D);
-          assert.notEqual(staging, h.engine.scene);
-          started.resolve();
-          if (phase === 'construction') await gate.promise;
-          return effect;
-        };
-        const modules = {
-          loadVfxTextures: () => phase === 'textures' ? gate.promise : Promise.resolve({}),
-          loadTyphoonTextures: () => phase === 'textures' ? gate.promise : Promise.resolve({}),
-          playEmberExplosion: build, createTyphoon: build,
-        };
-        h.engine.vfx = new VFXManager(h.engine, modules);
-        const { run } = h.begin();
-        const pending = h.engine.vfx[method]({}, run);
-        if (phase === 'construction') await started.promise;
-        h.invalidate(action);
-        gate.resolve({});
-        assert.equal(await pending, null);
-        assert.equal(h.engine.vfx._effects.size, 0);
-        assert.equal(h.engine.scene.children.length, 0);
-        if (phase === 'textures') assert.equal(built, 0);
-        else assert.equal(effect.disposed, true);
+for (const phase of ['textures', 'construction']) {
+  for (const action of ['Run', 'Reset', 'Clear']) {
+    test(`playEmberExplosion: ${action} invalidates pending ${phase} (E)`, async t => {
+      const h = await harness(t);
+      const gate = deferred();
+      const started = deferred();
+      let built = 0;
+      let effect;
+      const build = async staging => {
+        built++;
+        effect = { object3D: new THREE.Group(), disposed: false, on() {},
+          dispose() { this.disposed = true; this.object3D.removeFromParent(); } };
+        staging.add(effect.object3D);
+        assert.notEqual(staging, h.engine.scene);
+        started.resolve();
+        if (phase === 'construction') await gate.promise;
+        return effect;
+      };
+      h.engine.vfx = new VFXManager(h.engine, {
+        loadVfxTextures: () => phase === 'textures' ? gate.promise : Promise.resolve({}),
+        createTornadoRuntime: ({ scene }) => makeTornadoRuntime(scene),
+        playEmberExplosion: build,
       });
-    }
+      const { run } = h.begin();
+      const handle = h.engine.vfx.playEmberExplosion({}, run);
+      assert.equal(typeof handle.isFinished, 'function');
+      if (phase === 'construction') await started.promise;
+      h.invalidate(action);
+      gate.resolve({});
+      await flushAsyncWork();
+      h.engine.vfx.update(0);
+      assert.equal(handle.isFinished(), true);
+      assert.equal(h.engine.vfx._gameplayRecords.size, 0);
+      assert.equal(h.engine.vfx._visualRecords.length, 0);
+      assert.equal(h.engine.vfx._effects.size, 0);
+      assert.equal(h.engine.scene.children.includes(effect?.object3D), false);
+      if (phase === 'textures') assert.equal(built, 0);
+      else assert.equal(effect.disposed, true);
+    });
   }
+}
+
+for (const action of ['Run', 'Reset', 'Clear']) {
+  test(`playTornado: ${action} invalidates pending runtime initialization (E)`, async t => {
+    const h = await harness(t);
+    const gate = deferred();
+    const started = deferred();
+    let runtimeCount = 0;
+    let spawned = 0;
+    h.engine.vfx = new VFXManager(h.engine, {
+      loadVfxTextures: async () => ({}),
+      createTornadoRuntime: ({ scene }) => {
+        const index = ++runtimeCount;
+        const runtime = makeTornadoRuntime(scene, async () => {
+          if (index === 1) { started.resolve(); await gate.promise; }
+        });
+        const spawn = runtime.spawnTornado.bind(runtime);
+        runtime.spawnTornado = (...args) => { spawned++; return spawn(...args); };
+        return runtime;
+      },
+      playEmberExplosion: async () => null,
+    });
+    const { run } = h.begin();
+    const handle = h.engine.vfx.playTornado({}, run);
+    await started.promise;
+    h.invalidate(action);
+    gate.resolve({});
+    await flushAsyncWork();
+    assert.equal(handle.isFinished(), true);
+    assert.equal(spawned, 0);
+    assert.equal(h.engine.vfx._gameplayRecords.size, 0);
+    assert.equal(h.engine.vfx._visualRecords.length, 0);
+  });
 }
 
 test('current VFX and toolbar VFX still attach to the scene', async t => {
@@ -404,17 +472,26 @@ test('current VFX and toolbar VFX still attach to the scene', async t => {
     return effect;
   };
   h.engine.vfx = new VFXManager(h.engine, {
-    loadVfxTextures: async () => ({}), loadTyphoonTextures: async () => ({}),
-    playEmberExplosion: build, createTyphoon: build,
+    loadVfxTextures: async () => ({}),
+    createTornadoRuntime: ({ scene }) => makeTornadoRuntime(scene),
+    playEmberExplosion: build,
   });
   const { run, scope } = h.begin();
-  assert.equal(scope.playTyphoon, undefined, 'Typhoon is hidden from student code');
-  assert.equal(scope.playExplosion(), undefined, 'public VFX return contract stays void');
-  const effect = await h.engine.vfx.createTyphoon({}, run);
+  assert.equal(scope.playTyphoon, undefined, 'legacy Typhoon API is hidden from student code');
+  assert.equal(typeof scope.playTornado, 'function');
+  const explosion = scope.playExplosion();
+  const tornado = scope.playTornado();
   const toolbar = await h.engine.vfx.playEmberExplosion();
-  assert.equal(effect.object3D.parent, h.engine.scene);
-  assert.equal(toolbar.object3D.parent, h.engine.scene);
-  assert.equal(h.engine.vfx._effects.size, 3);
+  await flushAsyncWork();
+  assert.equal(typeof explosion.isFinished, 'function');
+  assert.equal(typeof tornado.isFinished, 'function');
+  assert.equal(typeof toolbar.isFinished, 'function');
+  assert.equal(h.engine.vfx._effects.size, 2);
+  assert.equal(h.engine.vfx._visualRecords.filter(record => record.type === 'tornado').length, 1);
+  assert.equal(h.engine.vfx._effects.size + h.engine.vfx._visualRecords.filter(record => record.type === 'tornado').length, 3);
+  assert.ok([...h.engine.vfx._effects].every(effect => effect.object3D.parent === h.engine.scene));
+  assert.ok(h.engine.vfx._visualRecords.filter(record => record.type === 'tornado')
+    .every(record => record.effect?.object3D.parent === h.engine.scene));
 });
 
 
