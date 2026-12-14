@@ -39,10 +39,13 @@ interface LightShapeOptions extends ShapeOptions {
   lightRadius?: number;
 }
 
-interface Vec3 {
+interface Point3 {
   x: number;
   y: number;
   z: number;
+}
+
+interface Vec3 extends Point3 {
   set(x: number, y: number, z: number): void;
 }
 
@@ -85,8 +88,8 @@ interface GameObject extends GameObjectLike {
   scale: Vec3;
   color: string;
   mass: number;
-  bounciness: number;
-  friction: number;
+  set bounciness(value: number);
+  set friction(value: number);
   /** True when this object falls and can be pushed */
   physicsEnabled: boolean;
   /** True when this object notices touches (even if it does not fall) */
@@ -128,10 +131,57 @@ interface GoldStar extends GameObject {
   setSpinRate(rate: number): this;
 }
 
-interface RedKey extends GameObjectLike {}
-interface GreenKey extends GameObjectLike {}
-interface YellowKey extends GameObjectLike {}
-interface BlueKey extends GameObjectLike {}
+interface RedKey extends GameObject {}
+interface GreenKey extends GameObject {}
+interface YellowKey extends GameObject {}
+interface BlueKey extends GameObject {}
+
+/** A student-created, ordered route of NavMesh-checked world positions. */
+interface WaypointSystem {
+    /** Name captured from the variable assigned to createWaypoint(). */
+    readonly displayName: string;
+  /** Show or hide this route's markers, labels, lines, and direction arrows. */
+  visible: boolean;
+  /** Connect the final point back to the first. Defaults to false. */
+  loop: boolean;
+  /** Number of waypoints; read-only. */
+  readonly count: number;
+  /** Add a point using x, y, z coordinates or one [x, y, z] / { x, y, z } value. */
+  addPoint(x: number, y: number, z: number): this;
+  addPoint(position: [number, number, number] | number[] | Point3): this;
+  /** Remove a one-based waypoint number. */
+  removePoint(index: number): this;
+  /** Remove all points while keeping this route. */
+  clear(): this;
+  /** Remove this waypoint system and its visuals. */
+  destroy(): void;
+}
+
+interface StudentDrone {
+  chase: boolean;
+  attack: boolean;
+  capture: boolean;
+  /** Horizontal wander radius from the Drone's starting position. Default 10; 0 disables wandering. */
+  range: number;
+  /** Current autonomous mode. Read-only; use followWaypoint() or wander() to change it. */
+  readonly movementMode: "wander" | "waypoint";
+  /** Follow a waypoint system created with createWaypoint(). */
+  followWaypoint(patrol: WaypointSystem): this;
+  /** Resume wandering around the established origin. Pass true to request a new origin. */
+  wander(resetOrigin?: boolean): this;
+  destroy(): void;
+}
+interface DroneOptions {
+  position?: [number, number, number] | number[] | Point3;
+  chase?: boolean;
+  attack?: boolean;
+  capture?: boolean;
+  range?: number;
+  /** Patrol speed in world units per second. Default 2. */
+  patrolSpeed?: number;
+  /** Chase speed in world units per second. Default 3.5. */
+  chaseSpeed?: number;
+}
 
 interface Player extends GameObjectLike {
   isGrounded(): boolean;
@@ -192,6 +242,9 @@ declare function findKeyBlue(): BlueKey | null;
 ${DEBUG_GOLD_STAR_ENABLED ? `/** Development only: a gold star with pulsing glow and glitter. Collision defaults on; physics defaults off. */
 declare function createGoldStar(options?: ShapeOptions): GoldStar;` : ''}
 declare function createCake(options?: ShapeOptions): GameObject;
+/** Create a visible route whose points are checked against the active NavMesh. */
+declare function createWaypoint(): WaypointSystem;
+declare function createDrone(options?: DroneOptions): StudentDrone | null;
 /** Gets the red door in this level, or null if there isn't one. */
 declare function findDoorRed(): Door | null;
 declare function findDoorGreen(): Door | null;
@@ -200,9 +253,13 @@ declare function findDoorBlue(): Door | null;
 
 interface ExplosionOptions {
   /** World position, like [0, 2, -8]. Skip this to play in front of you. */
-  position?: [number, number, number] | number[] | Vec3;
+  position?: [number, number, number] | number[] | Point3;
   /** How wide the blast is. Default 3. Max 10. */
   radius?: number;
+  /** The total time in seconds before the explosion detonates. This includes particle convergence and energy charging. Set to 0 to explode immediately. */
+  chargeDuration?: number;
+  /** How strong the explosion is. Default 100. Set to 0 for no physical blast. */
+  power?: number;
 }
 
 /**
@@ -210,7 +267,61 @@ interface ExplosionOptions {
  * With no arguments, it plays in front of the camera.
  * Pass a player or object to play it at that game object.
  */
-declare function playExplosion(options?: ExplosionOptions | GameObject | Player | [number, number, number]): void;
+interface ExplosionHandle {
+  stop(): void;
+  dispose(): void;
+  pause(): void;
+  resume(): void;
+  setPosition(x: number, y: number, z: number): void;
+  setPosition(position: [number, number, number]): void;
+  isFinished(): boolean;
+}
+
+declare function playExplosion(options?: ExplosionOptions | GameObjectLike | Point3 | [number, number, number]): ExplosionHandle | null;
+
+interface ThunderBoltOptions {
+  /** Where the lightning strikes. Skip this to play in front of you. */
+  position?: [number, number, number] | number[] | Point3;
+  /** How many seconds the lightning stays active. Default 2; from 0 to 60. */
+  duration?: number;
+  /** Strength of each lightning impact. Default 100; use 0 for a visual-only effect. */
+  power?: number;
+}
+
+interface ThunderBoltHandle {
+  stop(): void;
+  dispose(): void;
+  pause(): void;
+  resume(): void;
+  setPosition(x: number, y: number, z: number): void;
+  setPosition(position: [number, number, number]): void;
+  isFinished(): boolean;
+}
+
+/** Play lightning at a position, object, or player. */
+declare function playThunderBolt(options?: ThunderBoltOptions | GameObjectLike | Point3 | [number, number, number]): ThunderBoltHandle | null;
+
+interface TornadoOptions {
+  /** Where the tornado starts. Skip this to place it on the ground in front of you. */
+  position?: [number, number, number] | number[] | Point3;
+  /** Physical strength for the upcoming tornado physics. Default 100; use 0 for no strength. */
+  power?: number;
+  /** Tornado size and future area of influence. Default 1; range 0.05 to 10. */
+  radius?: number;
+}
+
+interface TornadoHandle {
+  stop(): void;
+  dispose(): void;
+  pause(): void;
+  resume(): void;
+  setPosition(x: number, y: number, z: number): void;
+  setPosition(position: [number, number, number]): void;
+  isFinished(): boolean;
+}
+
+/** Play the full Tornado effect at a position, object, or player. */
+declare function playTornado(options?: TornadoOptions | GameObjectLike | Point3 | [number, number, number]): TornadoHandle | null;
 declare function print(text: string | number, options?: PrintOptions): void;
 declare function setText(id: string, text: string, options?: PrintOptions): void;
 declare function clearText(): void;
@@ -220,8 +331,8 @@ declare function onUpdate(callback: (deltaTime: number) => void): void;
 
 declare function wait(ms: number): Promise<void>;
 declare function random(min?: number, max?: number): number;
-declare function distance(a: GameObject | Vec3, b: GameObject | Vec3): number;
-declare function destroy(object: GameObject): void;
+declare function distance(a: GameObjectLike | Point3, b: GameObjectLike | Point3): number;
+declare function destroy(object: { destroy(): void }): void;
 declare function findObject(name: string): GameObject | null;
 declare function findPlayer(): Player;
 declare function getPlayerPosition(): [number, number, number];

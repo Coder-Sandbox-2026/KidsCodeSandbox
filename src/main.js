@@ -181,11 +181,153 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
   }
 
   // ---- Editor ----
-  const editor = new EditorManager(editorContainer, { getPlayerPosition: () => engine.findPlayer()?.position });
+  const editor = new EditorManager(editorContainer, {
+    getPlayerPosition: () => engine.findPlayer()?.position,
+    getDroneSpawnPosition: () => engine.studentDrones?.getCameraSpawnPosition?.(),
+  });
 
   // ---- Engine ----
   const engine = new GameEngine(gameContainer, { fpsDebug: true });
   await engine.init();
+  // Developer-only ThunderBolt budget controls; intentionally absent from GameAPI/editor completions.
+  window.getVFXBudgetStatus = () => engine.vfx?.getVFXBudgetStatus?.() ?? null;
+  window.setVFXAdaptiveQualityEnabled = (enabled) => engine.vfx?.setAdaptiveQualityEnabled?.(enabled) ?? false;
+  window.setVFXQualityOverride = (tier) => engine.vfx?.setQualityOverride?.(tier) ?? null;
+  window.setTornadoPhysicsDiagnosticsEnabled = (enabled = true) => engine.vfx?.setTornadoPhysicsDiagnosticsEnabled?.(enabled) ?? false;
+  window.getTornadoPhysicsDiagnostics = () => engine.vfx?.getTornadoPhysicsDiagnostics?.() ?? null;
+  window.toggleNavMeshDebug = () => {
+    const navigation = engine.level?.navigation;
+    if (!navigation) return false;
+    navigation.setDebugEnabled(!navigation.debugRoot);
+    return Boolean(navigation.debugRoot);
+  };
+  window.setNavMeshDebugVisible = (visible) => {
+    const navigation = engine.level?.navigation;
+    if (!navigation) return false;
+    navigation.setDebugEnabled(Boolean(visible));
+    return Boolean(navigation.debugRoot);
+  };
+  window.setNavMeshDropLinksVisible = (visible) => {
+    const navigation = engine.level?.navigation;
+    if (!navigation) return false;
+    return navigation.setDropLinksDebugEnabled(Boolean(visible));
+  };
+  window.getNavMeshDiagnostics = () => {
+    const level = engine.level;
+    const navigation = level?.navigation;
+    const manager = navigation?.getDiagnostics?.() ?? {};
+    const generated = level?.navigationStats;
+    return {
+      currentLevel: engine.levelId,
+      source: generated ? 'generated' : navigation ? 'imported' : null,
+      registered: Boolean(manager.registered),
+      debugVisible: Boolean(manager.debugVisible),
+      dropLinkDebugVisible: Boolean(manager.dropLinkDebugVisible),
+      dropLinkGenerationEnabled: Boolean(manager.dropLinkGenerationEnabled),
+      generatedDropLinkCount: manager.generatedDropLinkCount ?? generated?.dropLinkCount ?? 0,
+      validDropLinkCount: manager.validDropLinkCount ?? generated?.dropLinkCount ?? 0,
+      rejectedDropLinkCount: manager.rejectedDropLinkCount ?? generated?.dropLinkRejectedCount ?? 0,
+      dropLinkCandidateCount: manager.dropLinkCandidateCount ?? generated?.dropLinkCandidateCount ?? 0,
+      maxDropHeight: manager.maxDropHeight ?? generated?.maxDropHeight ?? null,
+      dropLinks: manager.dropLinks ?? [],
+      vertexCount: manager.vertexCount ?? 0,
+      triangleCount: manager.triangleCount ?? 0,
+      connectedComponentCount: manager.connectedComponentCount ?? null,
+      totalWalkableSurfaceArea: generated?.surfaceArea ?? manager.surfaceArea ?? 0,
+      obstacleCutoutCount: generated?.obstacleCutoutCount ?? null,
+      groundSurfaceCount: generated?.groundSurfaceCount ?? null,
+      elevatedSurfaceCount: generated?.elevatedSurfaceCount ?? null,
+      staircaseConnectionCount: generated?.staircaseConnectionCount ?? null,
+      clearances: generated ? level.navigationClearances : null,
+      generationTimeMs: generated?.generationTimeMs ?? null,
+      validationWarnings: generated?.warnings ?? [],
+    };
+  };
+  window.getWaypointDiagnostics = () => engine.waypointManager?.getDiagnostics?.() ?? {
+    activeWaypointSystemCount: 0,
+    totalWaypointCount: 0,
+    activeNavMeshSource: null,
+  };
+  window.getStudentDroneDiagnostics = () => engine.studentDrones?.getDiagnostics?.() ?? {
+    count: 0, pending: 0, limit: 10, drones: [],
+  };
+  if (new URLSearchParams(window.location.search).get('vfxDebug') === '1') {
+    engine.vfx?.setVfxDebugEnabled?.(true);
+    const overlay = document.createElement('div');
+    overlay.id = 'vfx-debug-overlay';
+    Object.assign(overlay.style, {
+      position: 'fixed', right: '8px', top: '52px', zIndex: '2147483647',
+      maxWidth: 'min(560px, 48vw)', maxHeight: '48vh', overflow: 'hidden',
+      padding: '6px', background: 'rgba(8, 12, 22, 0.88)', color: '#d8f2ff',
+      font: '11px/1.3 ui-monospace, monospace', pointerEvents: 'none',
+      border: '1px solid #65b9db', borderRadius: '4px',
+    });
+    const copyButton = document.createElement('button');
+    copyButton.type = 'button';
+    copyButton.textContent = 'Copy log';
+    copyButton.setAttribute('aria-label', 'Copy VFX diagnostic log');
+    Object.assign(copyButton.style, { pointerEvents: 'auto', marginBottom: '4px', font: 'inherit', cursor: 'pointer' });
+    const output = document.createElement('pre');
+    output.setAttribute('aria-live', 'off');
+    Object.assign(output.style, { maxHeight: '44vh', overflow: 'hidden', margin: '0', whiteSpace: 'pre-wrap', userSelect: 'text' });
+    const isolation = document.createElement('select');
+    isolation.setAttribute('aria-label', 'Replacement Explosion visual isolation');
+    isolation.title = 'Temporary replacement Explosion visual isolation test';
+    Object.assign(isolation.style, { pointerEvents: 'auto', marginLeft: '6px', font: 'inherit', maxWidth: '220px' });
+    for (const [value, label] of [['', 'Isolation: off'], ['untexturedEmbers', 'Embers without texture'], ['opaqueBasicMaterial', 'Bright opaque material'], ['disableDepthTest', 'Disable depth test'], ['normalBlending', 'Normal blending'], ['rootSphere', 'Bright root sphere']]) {
+      const option = document.createElement('option'); option.value = value; option.textContent = label; isolation.appendChild(option);
+    }
+    isolation.addEventListener('pointerdown', (event) => event.stopPropagation());
+    isolation.addEventListener('change', () => engine.vfx?.setVfxDiagnosticIsolation?.(isolation.value || null));
+    overlay.append(copyButton, isolation, output);
+    const copyVfxLog = async () => {
+      try {
+        const snapshot = engine.vfx?.getVfxDebugSnapshot?.();
+        if (!snapshot) throw new Error('VFX diagnostics are unavailable.');
+        await navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
+        copyButton.textContent = 'Copied';
+      } catch {
+        copyButton.textContent = 'Copy failed';
+      }
+      window.setTimeout(() => { copyButton.textContent = 'Copy log'; }, 1400);
+    };
+    copyButton.addEventListener('pointerdown', (event) => event.stopPropagation());
+    copyButton.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      await copyVfxLog();
+    });
+    document.addEventListener('keydown', (event) => {
+      const target = event.target;
+      if (event.code !== 'KeyC' || event.repeat || event.ctrlKey || event.metaKey || event.altKey
+        || target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName || '')
+        || target?.closest?.('.monaco-editor, [contenteditable="true"]')) return;
+      void copyVfxLog();
+    });
+    document.body.appendChild(overlay);
+    const renderVfxDebug = () => {
+      const snapshot = engine.vfx?.getVfxDebugSnapshot?.();
+      if (!snapshot) return;
+      const rows = snapshot.instances.map((item) =>
+        `${item.gameplayId}/${item.visualId} ${item.phase} t=${Number(item.gameplayElapsed).toFixed(2)}/${Number(item.visualElapsed).toFixed(2)} attached=${item.attached} visible=${item.rootVisible} core=${item.coreVisible}:${Number(item.coreScale).toExponential(1)} opacity=${Number(item.coreOpacity).toFixed(2)} embers=${item.activeEmbers} updates=${item.updates} pos=${item.worldPosition.map((n) => n.toFixed(1)).join(',')} geom=${item.geometryCount} mat=${item.materialCount}/${item.materialValid} billboards=${item.emberRendererVisible}:${item.emberRendererCount}`,
+      );
+      output.textContent = [
+        `VFX DEBUG | ${snapshot.currentQualityTier}`,
+        `game ${snapshot.activeGameplayEffectCount}/${snapshot.maximumGameplayCapacity} visuals ${snapshot.activeVisualEffectCount}/${snapshot.maximumVisualEffectCount} budget ${snapshot.visualBudgetUsed}/${snapshot.maximumVisualBudget}`,
+        `charging ${snapshot.activeChargingExplosionVisualCount} detonation ${snapshot.activeDetonationExplosionVisualCount} only ${snapshot.gameplayOnlyExplosionCount} evictions ${snapshot.visualEvictionCount}`,
+        `pending ${snapshot.pendingVisualInitializationCount} failures ${snapshot.visualInitializationFailures} attached ${snapshot.chargingVisualSceneAttachmentCount} updated ${snapshot.chargingVisualsReceivingUpdates} visible cores ${snapshot.chargingVisualsWithVisibleCores} embers ${snapshot.activeConvergenceEmbers}`,
+        ...rows.slice(0, 10),
+        `RECENT EVENTS (newest last)`,
+        ...snapshot.events.slice(-8).map((event) => `${event.timestamp.slice(11, 23)} ${event.event} ${event.gameplayId || '-'} ${event.visualId || '-'} ${event.detail || ''}`),
+      ].join('\n');
+    };
+    renderVfxDebug();
+    window.setInterval(renderVfxDebug, 250);
+    window.getVFXDiagnosticSnapshot = () => engine.vfx?.getVfxDebugSnapshot?.() ?? null;
+    window.getVFXDiagnosticHistory = () => [...(engine.vfx?._vfxDebugHistory ?? [])];
+    window.getVFXDiagnosticComparison = () => engine.vfx?.getVFXDiagnosticComparison?.() ?? null;
+    window.getVFXDiagnosticSummary = () => engine.vfx?.getVFXDiagnosticSummary?.() ?? null;
+    window.setVFXDiagnosticIsolation = (mode) => engine.vfx?.setVfxDiagnosticIsolation?.(mode ?? null) ?? false;
+  }
   const caughtSequence = new PlayerCaughtSequence({
     engine,
     host: document.getElementById('viewport-pane'),

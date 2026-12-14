@@ -13,7 +13,15 @@ export function studentCreationOptions(options) {
 }
 
 const views = new WeakMap();
+const viewTargets = new WeakMap();
 const viewObservers = new WeakMap();
+
+/** Resolve a student-facing API view back to its registered internal object. */
+export function resolveStudentObject(value) {
+  return value && (typeof value === 'object' || typeof value === 'function')
+    ? viewTargets.get(value) ?? value : value;
+}
+
 export function studentObject(object, onCall = null) {
   if (!object) return object;
   if (onCall) {
@@ -29,19 +37,21 @@ export function studentObject(object, onCall = null) {
     return methods.get(key);
   };
   let view;
-  view = new Proxy(object, {
-    get(target, key) {
+  // The facade target has no fixed own properties. That lets this Proxy wrap
+  // methods even when the approved API object has immutable own methods.
+  view = new Proxy(Object.create(Object.getPrototypeOf(object)), {
+    get(_facade, key) {
       if (key === 'scale' || key === 'rotation') {
         if (!vectors.has(key)) {
           const factor = key === 'scale' ? 100 : 180 / Math.PI;
-          const value = target[key];
+          const value = object[key];
           vectors.set(key, new Proxy(value, {
             get(vector, axis) {
               if (['x', 'y', 'z'].includes(axis)) return vector[axis] * factor;
               if (axis === 'set' || axis === 'setScalar') return (...args) => {
                 if (axis === 'setScalar') args = [args[0], args[0], args[0]];
                 const converted = args.map(n => n / factor);
-                if (key === 'scale') target._setScaleComponents(...converted);
+                if (key === 'scale') object._setScaleComponents(...converted);
                 else value.set(...converted);
                 return vectors.get(key);
               };
@@ -51,7 +61,7 @@ export function studentObject(object, onCall = null) {
                 const candidate = value.clone();
                 const result = candidate[axis](...args);
                 if (!candidate.equals(value)) {
-                  target._setScaleComponents(candidate.x, candidate.y, candidate.z);
+                  object._setScaleComponents(candidate.x, candidate.y, candidate.z);
                 }
                 return result === candidate ? vectors.get(key) : result;
               };
@@ -60,7 +70,7 @@ export function studentObject(object, onCall = null) {
             set(vector, axis, next) {
               if (key === 'scale' && ['x', 'y', 'z'].includes(axis)) {
                 const components = ['x', 'y', 'z'].map(a => a === axis ? next / factor : vector[a]);
-                target._setScaleComponents(...components);
+                object._setScaleComponents(...components);
               } else {
                 vector[axis] = ['x', 'y', 'z'].includes(axis) ? next / factor : next;
               }
@@ -70,26 +80,41 @@ export function studentObject(object, onCall = null) {
         }
         return vectors.get(key);
       }
-      if (key === 'setScale') return method(key, (...args) => { target.setScale(...args.map(n => n / 100)); return view; });
+      if (key === 'setScale') return method(key, (...args) => { object.setScale(...args.map(n => n / 100)); return view; });
       if (key === 'onClick') return method(key, callback => {
         if (typeof callback !== 'function') throw new TypeError('onClick() expects a function');
-        target.onClick(event => callback(event == null ? event : { ...event, gameObject: studentObject(event.gameObject) }));
+        object.onClick(event => callback(event == null ? event : { ...event, gameObject: studentObject(event.gameObject) }));
         return view;
       });
       if (key === 'onCollision') return method(key, callback => {
         if (typeof callback !== 'function') throw new TypeError('onCollision() expects a function');
-        for (const observer of viewObservers.get(target) ?? []) observer('onCollision');
-        target.onCollision(other => callback(other?.mesh ? studentObject(other) : other));
+        for (const observer of viewObservers.get(object) ?? []) observer('onCollision');
+        object.onCollision(other => callback(other?.mesh ? studentObject(other) : other));
         return view;
       });
-      const member = Reflect.get(target, key, target);
+      const member = Reflect.get(object, key, object);
       if (typeof member !== 'function') return member;
       return method(key, (...args) => {
-        const result = member.apply(target, args);
-        return result === target ? view : result;
+        const result = member.apply(object, args);
+        return result === object ? view : result;
       });
     },
+    set(_facade, key, next) { return Reflect.set(object, key, next, object); },
+    defineProperty(_facade, key, descriptor) {
+      if (descriptor.configurable !== true) return false;
+      return Reflect.defineProperty(object, key, descriptor);
+    },
+    deleteProperty(_facade, key) { return Reflect.deleteProperty(object, key); },
+    has(_facade, key) { return Reflect.has(object, key); },
+    ownKeys() { return Reflect.ownKeys(object); },
+    getOwnPropertyDescriptor(_facade, key) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(object, key);
+      return descriptor ? { ...descriptor, configurable: true } : undefined;
+    },
+    preventExtensions() { return false; },
+    setPrototypeOf() { return false; },
   });
   views.set(object, view);
+  viewTargets.set(view, object);
   return view;
 }

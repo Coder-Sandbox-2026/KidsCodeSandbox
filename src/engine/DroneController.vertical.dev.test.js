@@ -183,3 +183,110 @@ test('ground following remains stable at 30, 60, and 120 FPS', async () => {
     cleanup(scenario);
   }
 });
+
+test('route-validated predictive ground following carries a student Drone up physical stairs', async () => {
+  for (const fps of [30, 60, 100]) for (const speed of [0.1, 1, 2, 5, 10]) {
+  const physics = new PhysicsManager();
+  await physics.init();
+  addBox(physics, { hx: 20, hy: 0.1, hz: 24 });
+  for (let index = 0; index < 16; index++) {
+    const height = (index + 1) * 0.25;
+    addBox(physics, { x: 0, y: height / 2, z: 3.375 - index * 1.25,
+      hx: 2, hy: height / 2, hz: 0.625 });
+  }
+  addBox(physics, { x: 0, y: 3.8, z: -23, hx: 9, hy: 0.2, hz: 7 });
+  const navigationManager = {
+    getSurfaceHeightAtXZ(x, z) {
+      if (Math.abs(x) > 1.5 || z < -20 || z > 5) return null;
+      return { height: THREE.MathUtils.clamp((4 - z) * 4 / 20.625, 0, 4) };
+    },
+    isRouteNavigable(route) {
+      return route.every(point => Math.abs(point.x) <= 1.5 && point.z >= -20 && point.z <= 5);
+    },
+  };
+  const scene = new THREE.Scene();
+  const root = new THREE.Group();
+  root.name = 'StudentDroneA';
+  root.position.set(0, 1.1, 5);
+  scene.add(root);
+  scene.updateMatrixWorld(true);
+  const drone = new DroneController(root, {
+    physics,
+    engine: { physics },
+    navigationManager,
+    studentCreated: true,
+    studentBehavior: { patrolSpeed: speed },
+    config: { navigationEnabled: false, hoverHeight: 1.1, collisionRadius: 0.45,
+      groundDetectionRadius: 0.25, groundFollowSpeed: 4 },
+  });
+  const dt = 1 / fps;
+  const maxFrames = Math.ceil(25 / speed * fps) + fps * 2;
+  for (let frame = 0; frame < maxFrames && drone.virtualFeetWorld.z > -18; frame++) {
+    physics.step(dt);
+    const next = drone.virtualFeetWorld.clone();
+    next.z -= speed * dt;
+    drone.studentRequestedMovementSpeed = speed;
+    drone._applyPosition(next, dt);
+  }
+
+  assert.ok(drone.virtualFeetWorld.z <= -17.5, `fps=${fps} speed=${speed} z=${drone.virtualFeetWorld.z}`);
+  assert.ok(drone.virtualFeetWorld.y >= 3.75, `fps=${fps} speed=${speed} feet=${drone.virtualFeetWorld.y}`);
+  assert.equal(drone.verticalState, DRONE_VERTICAL_STATES.GROUNDED);
+  assert.ok(drone.studentMovementDiagnostics.forwardGroundSamplingDistance <= 0.675 + 1e-4);
+  assert.ok(drone.studentMovementDiagnostics.ascending || drone.virtualFeetWorld.y >= 3.75);
+  let maximumVerticalFrameChange = 0;
+  for (let frame = 0; frame < maxFrames && drone.virtualFeetWorld.z < 4.5; frame++) {
+    physics.step(dt);
+    const previousY = drone.virtualFeetWorld.y;
+    const next = drone.virtualFeetWorld.clone();
+    next.z += speed * dt;
+    drone.studentRequestedMovementSpeed = speed;
+    drone._applyPosition(next, dt);
+    maximumVerticalFrameChange = Math.max(maximumVerticalFrameChange,
+      Math.abs(drone.virtualFeetWorld.y - previousY));
+  }
+  for (let frame = 0; frame < fps; frame++) {
+    physics.step(dt);
+    const previousY = drone.virtualFeetWorld.y;
+    drone._applyPosition(drone.virtualFeetWorld.clone(), dt);
+    maximumVerticalFrameChange = Math.max(maximumVerticalFrameChange,
+      Math.abs(drone.virtualFeetWorld.y - previousY));
+  }
+  assert.ok(drone.virtualFeetWorld.z >= 4.4, `fps=${fps} speed=${speed} reverse z=${drone.virtualFeetWorld.z}`);
+  assert.ok(Math.abs(drone.virtualFeetWorld.y - 0.1) < 0.15, `fps=${fps} speed=${speed} reverse feet=${drone.virtualFeetWorld.y}`);
+  assert.ok(maximumVerticalFrameChange < 0.2, `fps=${fps} speed=${speed} vertical frame change=${maximumVerticalFrameChange}`);
+  drone.clear();
+  physics.world.free();
+  }
+});
+
+test('predictive ground following rejects physical rises across invalid NavMesh segments', async () => {
+  const physics = new PhysicsManager();
+  await physics.init();
+  addBox(physics);
+  addBox(physics, { x: 1, y: 0.125, hx: 0.5, hy: 0.125, hz: 1 });
+  const scene = new THREE.Scene();
+  const root = new THREE.Group();
+  root.name = 'StudentDroneA';
+  root.position.set(0, 1.1, 0);
+  scene.add(root);
+  scene.updateMatrixWorld(true);
+  const drone = new DroneController(root, {
+    physics,
+    engine: { physics },
+    studentCreated: true,
+    navigationManager: {
+      getSurfaceHeightAtXZ(x) { return { height: Math.max(0, x * 0.2) }; },
+      isRouteNavigable() { return false; },
+    },
+    config: { navigationEnabled: false, hoverHeight: 1.1 },
+  });
+
+  const predicted = drone._predictUpcomingGround(
+    new THREE.Vector3(0.1, 0, 0), { x: 0, z: 0 }, 1 / 60,
+  );
+  assert.equal(predicted, null);
+  assert.equal(drone.studentMovementDiagnostics.ascending, false);
+  drone.clear();
+  physics.world.free();
+});

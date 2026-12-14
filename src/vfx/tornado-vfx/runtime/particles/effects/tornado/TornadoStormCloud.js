@@ -1,0 +1,2 @@
+import {TornadoSmoke} from './TornadoSmoke.js';
+export class TornadoStormCloud extends TornadoSmoke{constructor(config,texture){super(config,texture,{isStorm:true,count:34,grid:[3,3],color:config.stormColor,yMin:config.height*.72,yMax:config.height*1.06,radialScale:1.18,sizeMin:2.1,sizeMax:4.1,speed:config.stormRotationSpeed,opacity:config.stormOpacity,brightness:config.stormBrightness,shadingInfluence:config.stormContrast,edgeSoftness:config.stormEdgeSoftness})}}

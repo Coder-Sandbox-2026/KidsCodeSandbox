@@ -68,6 +68,37 @@ test('numbered DroneA placeholders and waypoint paths stay independently associa
 
 });
 
+test('student-created controller stays stationary without detection or route markers', async t => {
+  const physics = new PhysicsManager();
+  await physics.init();
+  const player = new Player(new THREE.PerspectiveCamera(), physics);
+  player.setPlayerPosition([100, 1.4, 100]);
+  const scene = new THREE.Scene();
+  const root = new THREE.Group();
+  root.position.set(10, 3, 5);
+  scene.add(root);
+  scene.updateMatrixWorld(true);
+  const behavior = { chase: true, capture: false, attack: false, range: 3 };
+  const drone = new DroneController(root, {
+    studentCreated: true, studentBehavior: behavior,
+    engine: { physics, player }, physics,
+    config: { navigationEnabled: false, movementEnabled: false },
+  });
+  t.after(() => { drone.clear(); player.dispose(); physics.world.free(); physics._eventQueue.free(); });
+
+  assert.equal(drone.valid, true);
+  assert.equal(drone.state, DRONE_STATES.IDLE);
+  assert.equal(drone.studentHomePosition.x, 10);
+  assert.equal(drone.studentHomePosition.z, 5);
+  for (let i = 0; i < 120; i++) drone.update(1 / 60);
+  assert.ok(Math.abs(root.position.x - 10) < 0.05);
+  assert.ok(Math.abs(root.position.z - 5) < 0.05);
+  assert.equal(drone.getDetectionState(), 'UNAWARE');
+  assert.equal(drone.studentMode, 'IDLE');
+  assert.equal(drone.studentActiveMovementTarget, null);
+  assert.equal(drone.studentFinalCommandedHorizontalMovement.length(), 0);
+});
+
 test('unreachable recovery enters stranded scanning and can escape when a route appears', async t => {
   const physics = new PhysicsManager();
   await physics.init();

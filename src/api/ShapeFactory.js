@@ -99,6 +99,7 @@ function buildObject(mesh, engine, opts = {}, objectOpts = {}) {
   const obj = new GameObject(mesh, engine, physicsInfo, {
     collision: !!opts.collision,
     ownsGeometry: true,
+    tornadoEligible: true,
     ignorePlayer: opts.ignorePlayer,
     ...objectOpts,
   });

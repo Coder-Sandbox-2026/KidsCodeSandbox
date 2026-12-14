@@ -71,7 +71,23 @@ export const PRINT_OPTIONS = [
 /** Options for playExplosion() */
 export const EXPLOSION_OPTIONS = [
   optionField('position', '[x, y, z]', 'Where the explosion happens. Skip this to play it in front of you.', { example: '[0, 2, -8]' }),
-  optionField('radius', 'a number', 'How wide the blast is. Default is 3. The biggest you can use is 10.', { example: '3' }),
+  optionField('radius', 'a number', 'How wide the blast is. Default is 3. Maximum is 30.', { example: '3' }),
+  optionField('chargeDuration', 'a number', 'The total time in seconds before the explosion detonates. This includes particle convergence and energy charging. Set to 0 to explode immediately.', { example: '1.5' }),
+  optionField('power', 'a number', 'How strong the explosion is. Default is 100. Higher numbers create stronger explosions. Set to 0 for an explosion that does not push objects.', { example: '100' }),
+];
+
+/** Options for playThunderBolt() */
+export const THUNDERBOLT_OPTIONS = [
+  optionField('position', '[x, y, z]', 'Where the lightning strikes. Skip this to play it in front of you.', { example: '[0, 2, -8]' }),
+  optionField('duration', 'a number', 'How many seconds the lightning stays active. Default is 2. Choose a value from 0 to 60.', { example: '5' }),
+  optionField('power', 'a number', 'How strong each lightning impact is. Default is 100. Use 0 for a visual-only effect.', { example: '100' }),
+];
+
+/** Options for playTornado() */
+export const TORNADO_OPTIONS = [
+  optionField('position', '[x, y, z]', 'Where the tornado starts. Skip this to place it on the ground in front of you.', { example: '[10, 0, 5]' }),
+  optionField('power', 'a number', 'Physical strength for the upcoming tornado physics. Default is 100; use 0 for no strength.', { example: '100' }),
+  optionField('radius', 'a number from 0.05 to 10', 'The tornado size and future area of influence. Default is 1.', { example: '5' }),
 ];
 
 export const ENABLE_PHYSICS_OPTIONS = [
@@ -103,6 +119,25 @@ export const PLAYER_SETTING_OPTIONS = [
 
 /** Global API completions */
 export const API_DOCS = [
+  {
+    label: 'createDrone', kind: 'Function', detail: 'Create a wandering DroneA',
+    doc: 'createDrone(options?)\n\nCreates a student DroneA in its default wander mode. The default position is 5 units in front of the camera. chase and capture default to false. attack is stored for a future phase. range controls the horizontal wander radius from its fixed starting point and defaults to 10. patrolSpeed and chaseSpeed set movement speed in world units per second; defaults are 2 and 3.5. Maximum 10 student-created Drones per level.\n\nExample:\nconst drone = createDrone({ position: [0, 2, 5] });\ndrone.chase = true;\ndrone.destroy();',
+    options: [
+      optionField('position', '[x, y, z]', 'Where to put the Drone. Skip to use a point in front of the camera.', { example: '[10, 2, 5]' }),
+      optionField('chase', 'true or false', 'Allow the Drone to chase when detection behavior is enabled. Default false.', { example: 'false' }),
+      optionField('attack', 'true or false', 'Reserved for future combat behavior. Default false.', { example: 'false' }),
+      optionField('capture', 'true or false', 'Use DroneA caught behavior when the Player is detected. Default false.', { example: 'false' }),
+      optionField('patrolSpeed', 'a number 0 or greater', 'Patrol speed in world units per second. Default 2.', { example: '2' }),
+      optionField('chaseSpeed', 'a number 0 or greater', 'Chase speed in world units per second. Default 3.5.', { example: '3.5' }),
+      optionField('range', 'a number 0 or greater', 'Horizontal wander radius from the Drone’s fixed starting point. Default 10; 0 disables wandering translation.', { example: '10' }),
+    ],
+    completion: call('createDrone', 'createDrone({\n\tposition: [0, 2, 5],\n\tchase: false,\n\tattack: false,\n\tcapture: false,\n\trange: 10\n})', undefined, { currentDronePositionAtAccept: true }),
+  },
+  {
+    label: 'createWaypoint', kind: 'Function', detail: 'Create a waypoint route',
+    doc: 'createWaypoint()\n\nCreates a visible waypoint route. Add destinations with route.addPoint(x, y, z). Waypoints are checked against the active level NavMesh.\n\nExample:\nconst route = createWaypoint();\nroute.addPoint(0, 0, 5);\nroute.addPoint(10, 0, 5);',
+    completion: call('createWaypoint', 'createWaypoint()'),
+  },
   ...['Green', 'Yellow', 'Blue'].map(color => ({
     label: `findDoor${color}`, kind: 'Function', detail: `Find the ${color.toLowerCase()} door, if there is one`,
     doc: `findDoor${color}()\n\nFinds the ${color.toLowerCase()} door in this level, or null if there isn't one.`,
@@ -257,12 +292,36 @@ export const API_DOCS = [
     label: 'playExplosion',
     kind: 'Function',
     detail: 'Play the ember explosion effect',
-    doc: 'playExplosion(options)\n\nPlays a fire ember explosion in the 3D world.\nWith no arguments, it plays in front of you.\nYou can also pass a player or object to play it there.\n\nOptions: position, radius\n\nExample:\nplayExplosion();\nplayExplosion({ position: [0, 2, -8], radius: 3 });\nonKeyPressed("KeyE", () => playExplosion());',
+    doc: 'playExplosion(options)\n\nPlays a fire ember explosion in the 3D world.\nWith no arguments, it plays in front of you.\nYou can also pass a player or object to play it there.\n\nOptions: position, radius, chargeDuration, power\n\nExample:\nplayExplosion();\nplayExplosion({ position: [0, 2, -8], radius: 3, chargeDuration: 1.5, power: 100 });\nonKeyPressed("KeyE", () => playExplosion());',
     options: EXPLOSION_OPTIONS,
     completion: call(
       'playExplosion',
       'playExplosion()',
-      'playExplosion({\n\tposition: [0, 2, -8],\n\tradius: ${1:3}\n})'
+      'playExplosion({\n\tposition: [0, 2, -8],\n\tradius: ${1:3},\n\tchargeDuration: ${2:1.5},\n\tpower: ${3:100}\n})'
+    ),
+  },
+  {
+    label: 'playThunderBolt',
+    kind: 'Function',
+    detail: 'Play a lightning strike effect',
+    doc: 'playThunderBolt(options)\n\nPlay a lightning strike effect. With no arguments, it plays in front of the camera. Pass a player or object to play it at that game object’s location.\n\nOptions: position, duration, power\n\nExample:\nplayThunderBolt();\nplayThunderBolt({ position: [0, 2, -8], duration: 5, power: 250 });',
+    options: THUNDERBOLT_OPTIONS,
+    completion: call(
+      'playThunderBolt',
+      'playThunderBolt()',
+      'playThunderBolt({\n\tposition: [0, 2, -8],\n\tduration: ${1:2},\n\tpower: ${2:100}\n})'
+    ),
+  },
+  {
+    label: 'playTornado',
+    kind: 'Function',
+    detail: 'Play a swirling tornado effect',
+    doc: 'playTornado(options?)\n\nPlays the full Tornado effect on the ground. With no position, it appears in front of you.\n\nOptions: position, power, radius\n\nExample:\nplayTornado();\nplayTornado({ position: [10, 0, 5] });\nplayTornado({ position: [10, 0, 5], power: 200, radius: 5 });',
+    options: TORNADO_OPTIONS,
+    completion: call(
+      'playTornado',
+      'playTornado()',
+      'playTornado({\n\tposition: [10, 0, 5],\n\tpower: ${1:100},\n\tradius: ${2:1}\n})'
     ),
   },
 
@@ -394,6 +453,66 @@ export const KEYWORD_DOCS = [
 
 /** Object member completions (shown after cube.) */
 export const MEMBER_DOCS = [
+  { label: 'chase', kind: 'Property', detail: 'Allow DroneA to chase the Player', doc: 'drone.chase\n\nReadable and writable. Defaults to false.', completion: ident('chase', 'chase = ${1:true}') },
+  { label: 'attack', kind: 'Property', detail: 'Reserved Drone behavior setting', doc: 'drone.attack\n\nReadable and writable boolean reserved for future combat behavior. It currently has no gameplay effect.', completion: ident('attack', 'attack = ${1:false}') },
+  { label: 'capture', kind: 'Property', detail: 'Enable the existing caught behavior', doc: 'drone.capture\n\nReadable and writable. Defaults to false. When true, uses DroneA detection and caught behavior.', completion: ident('capture', 'capture = ${1:true}') },
+  { label: 'range', kind: 'Property', detail: 'Drone wander radius', doc: 'drone.range\n\nReadable and writable nonnegative number. Defaults to 10 world units and controls the wander boundary around the Drone’s fixed starting point.', completion: ident('range', 'range = ${1:10}') },
+  { label: 'movementMode', kind: 'Property', detail: 'Current Drone movement mode', doc: 'drone.movementMode\n\nRead-only. Returns "wander" or "waypoint". Use followWaypoint() or wander() to change the mode.', completion: ident('movementMode') },
+  { label: 'followWaypoint', kind: 'Method', detail: 'Follow a waypoint route', doc: 'drone.followWaypoint(patrol)\n\nMakes this Drone follow the ordered points in a waypoint system created with createWaypoint(). Each Drone follows the route independently.', completion: call('followWaypoint', 'followWaypoint(${1:patrol})') },
+  { label: 'wander', kind: 'Method', detail: 'Switch this Drone to Wander mode', doc: 'drone.wander(resetOrigin?)\n\nResumes wandering around the Drone’s established starting area. Pass true to set a new wander origin when the Drone is safely on the ground.', completion: call('wander', 'wander(${1:false})') },
+  { label: 'destroy', kind: 'Method', detail: 'Remove this object', doc: 'destroy()\n\nRemoves this object and releases the resources it owns.', completion: call('destroy', 'destroy()') },
+  { label: 'x', kind: 'Property', detail: 'X coordinate or component', doc: 'point.x\n\nReads or changes the horizontal X component.', completion: ident('x') },
+  { label: 'y', kind: 'Property', detail: 'Y coordinate or component', doc: 'point.y\n\nReads or changes the vertical Y component.', completion: ident('y') },
+  { label: 'z', kind: 'Property', detail: 'Z coordinate or component', doc: 'point.z\n\nReads or changes the depth Z component.', completion: ident('z') },
+  { label: 'set', kind: 'Method', detail: 'Set all three vector components',
+    doc: 'vector.set(x, y, z)\n\nSets the X, Y, and Z components of this position, rotation, or scale vector.',
+    completion: call('set', 'set(${1:0}, ${2:0}, ${3:0})') },
+  { label: 'length', kind: 'Property', detail: 'Number of items or characters',
+    doc: 'value.length\n\nFor a list, returns its number of items. For text, returns its number of characters.', completion: ident('length') },
+  { label: 'includes', kind: 'Method', detail: 'Check whether a list contains a value',
+    doc: 'list.includes(value)\n\nReturns true when the list contains the given value.', completion: call('includes', 'includes(${1:value})') },
+  { label: 'indexOf', kind: 'Method', detail: 'Find a value in a list',
+    doc: 'list.indexOf(value)\n\nReturns the position of the first matching item, or -1 if the list does not contain it.', completion: call('indexOf', 'indexOf(${1:value})') },
+  { label: 'join', kind: 'Method', detail: 'Join list items into text',
+    doc: 'list.join(separator)\n\nCombines the list items into text, using the separator between items.', completion: call('join', 'join("${1:, }")') },
+  { label: 'slice', kind: 'Method', detail: 'Copy part of a list or text',
+    doc: 'value.slice(start, end)\n\nReturns a copy of a list range or part of a text value.', completion: call('slice', 'slice(${1:0}, ${2:1})') },
+  { label: 'map', kind: 'Method', detail: 'Make a new list by changing each item',
+    doc: 'list.map(callback)\n\nRuns a callback for each item and returns a new list of its results.', completion: call('map', 'map((${1:item}) => ${2:item})') },
+  { label: 'filter', kind: 'Method', detail: 'Make a list containing matching items',
+    doc: 'list.filter(callback)\n\nReturns a new list with only the items accepted by the callback.', completion: call('filter', 'filter((${1:item}) => ${2:true})') },
+  { label: 'forEach', kind: 'Method', detail: 'Run code once for each list item',
+    doc: 'list.forEach(callback)\n\nRuns the callback once for every item in the list.', completion: call('forEach', 'forEach((${1:item}) => {\n\t${0}\n})') },
+  { label: 'push', kind: 'Method', detail: 'Add an item to the end of a list',
+    doc: 'list.push(value)\n\nAdds the given item to the end of the list.', completion: call('push', 'push(${1:value})') },
+  { label: 'pop', kind: 'Method', detail: 'Remove the last item from a list',
+    doc: 'list.pop()\n\nRemoves and returns the last item in the list.', completion: call('pop', 'pop()') },
+  { label: 'displayName', kind: 'Property', detail: 'Name shown for this waypoint route',
+    doc: 'route.displayName\n\nThe display name captured when this route was assigned to a variable.', completion: ident('displayName') },
+  {
+    label: 'addPoint', kind: 'Method', detail: 'Add a waypoint at a world position',
+    doc: 'route.addPoint(x, y, z)\n\nAdds a destination to the end of the route. You can also pass [x, y, z] or { x, y, z }. Nearby NavMesh positions are checked and snapped safely. Selecting this completion inserts your current Player coordinates.\n\nExample:\nroute.addPoint(12.35, 0.9, -8.42);',
+    completion: call('addPoint', 'addPoint(0, 0, 0)', 'addPoint(0, 0, 0)', { currentPositionAtAccept: true }),
+    currentPositionAtAccept: true,
+  },
+  {
+    label: 'removePoint', kind: 'Method', detail: 'Remove a waypoint by its one-based number',
+    doc: 'route.removePoint(index)\n\nRemoves the numbered waypoint. Waypoint numbers start at 1, so removePoint(1) removes the first point.\n\nExample:\nroute.removePoint(2);',
+    completion: call('removePoint', 'removePoint(${1:1})'),
+  },
+  {
+    label: 'clear', kind: 'Method', detail: 'Clear the current contents',
+    doc: 'clear()\n\nRemoves the current contents without deleting the object. The object can be used again afterward.',
+    completion: call('clear', 'clear()'),
+  },
+  { label: 'visible', kind: 'Property', detail: 'Show or hide all route visuals',
+    doc: 'route.visible\n\nSet true to show markers and route lines. Set false to hide the visuals while keeping the waypoint data.',
+    completion: ident('visible', 'visible = ${1:true}') },
+  { label: 'loop', kind: 'Property', detail: 'Connect the last waypoint back to the first',
+    doc: 'route.loop\n\nSet true to add a closing route segment from the final waypoint back to Waypoint 1. It defaults to false.',
+    completion: ident('loop', 'loop = ${1:true}') },
+  { label: 'count', kind: 'Property', detail: 'Read how many waypoints are in this route',
+    doc: 'route.count\n\nRead-only number of waypoints in the route.', completion: ident('count') },
   {
     label: 'lockDoor', kind: 'Method', detail: 'Lock or unlock a door',
     doc: 'door.lockDoor(locked)\n\nUse true to lock the door or false to unlock it.',
@@ -482,6 +601,18 @@ export const MEMBER_DOCS = [
     doc: 'other.isPlayer()\n\nReturns true only for the player you control.\nUse this inside onCollision to detect player touches.\n\nExample:\nif (other.isPlayer()) {\n  print("The player touched me!");\n}',
     completion: call('isPlayer', 'isPlayer()'),
   },
+  { label: 'stop', kind: 'Method', detail: 'Stop this visual effect',
+    doc: 'handle.stop()\n\nStops this effect and its gameplay behavior.', completion: call('stop', 'stop()') },
+  { label: 'dispose', kind: 'Method', detail: 'Cancel and release this visual effect',
+    doc: 'handle.dispose()\n\nCancels this effect and releases its owned resources.', completion: call('dispose', 'dispose()') },
+  { label: 'pause', kind: 'Method', detail: 'Pause this visual effect',
+    doc: 'handle.pause()\n\nPauses this effect while keeping its handle available.', completion: call('pause', 'pause()') },
+  { label: 'resume', kind: 'Method', detail: 'Resume this visual effect',
+    doc: 'handle.resume()\n\nResumes an effect that was paused.', completion: call('resume', 'resume()') },
+  { label: 'setPosition', kind: 'Method', detail: 'Move this visual effect',
+    doc: 'handle.setPosition(x, y, z)\n\nMoves this effect to a new world position.', completion: call('setPosition', 'setPosition(${1:0}, ${2:0}, ${3:0})') },
+  { label: 'isFinished', kind: 'Method', detail: 'Check whether this effect has finished',
+    doc: 'handle.isFinished()\n\nReturns true when this effect has finished or was cancelled.', completion: call('isFinished', 'isFinished()') },
 ];
 
 /** Shown after player. */
@@ -531,7 +662,7 @@ export const CONSOLE_DOCS = [
   { label: 'debug', kind: 'Method', detail: 'Print a debug message', doc: 'console.debug(message)', completion: call('debug', 'debug(${1:"Hello!"})') },
   { label: 'warn', kind: 'Method', detail: 'Print a warning', doc: 'console.warn(message)', completion: call('warn', 'warn(${1:"Careful!"})') },
   { label: 'error', kind: 'Method', detail: 'Print an error', doc: 'console.error(message)', completion: call('error', 'error(${1:"Oops!"})') },
-  { label: 'clear', kind: 'Method', detail: 'Clear the Console panel', doc: 'console.clear()', completion: call('clear', 'clear()') },
+  { label: 'clear', kind: 'Method', detail: 'Clear the current contents', doc: 'clear()\n\nRemoves the current contents without deleting the object. The object can be used again afterward.', completion: call('clear', 'clear()') },
   { label: 'assert', kind: 'Method', detail: 'Warn if something is not true', doc: 'console.assert(ok, message)\n\nPrints an error only if ok is false.', completion: call('assert', 'assert(${1:true}, "${2:message}")') },
   { label: 'table', kind: 'Method', detail: 'Print a list or object as lines', doc: 'console.table(data)', completion: call('table', 'table(${1:data})') },
   { label: 'time', kind: 'Method', detail: 'Start a timer', doc: 'console.time(label)', completion: call('time', 'time("${1:default}")') },

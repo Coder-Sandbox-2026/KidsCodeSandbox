@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { EnvironmentResources } from './EnvironmentResources.js';
 import { configureShadowParticipation } from './shadowParticipation.js';
+import { NavigationManager } from './NavigationManager.js';
+import { ProceduralNavMeshGenerator, PROCEDURAL_NAV_CLEARANCE } from './ProceduralNavMeshGenerator.js';
 
 const SIZE = 140;
 const COLORS = {
@@ -8,6 +10,22 @@ const COLORS = {
   foliage: 0x239951, foliageLight: 0x38b869, rock: 0x8396ae,
   cliff: 0x7186aa, teal: 0x00bed3, yellow: 0xffca28,
 };
+
+function convexHull(points) {
+  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [], upper = [];
+  for (const point of sorted) {
+    while (lower.length >= 2 && cross(lower.at(-2), lower.at(-1), point) <= 0) lower.pop();
+    lower.push(point);
+  }
+  for (const point of sorted.reverse()) {
+    while (upper.length >= 2 && cross(upper.at(-2), upper.at(-1), point) <= 0) upper.pop();
+    upper.push(point);
+  }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
 
 export class ChallengeLevel1 {
   constructor(scene, physics, resources = new EnvironmentResources(), { sunWorldPosition } = {}) {
@@ -19,6 +37,10 @@ export class ChallengeLevel1 {
     this.meshes = [];
     this.physicsBodies = [];
     this.cloudDescriptors = null;
+    this.navObstacles = [];
+    this.navigation = null;
+    this.navigationRoot = null;
+    this.navigationStats = null;
   }
 
   _mesh(geometry, material, x, y, z, scale = [1, 1, 1]) {
@@ -131,30 +153,40 @@ export class ChallengeLevel1 {
 
   build() {
     if (this.meshes.length) return;
-    this._checkerBase(SIZE, 1, SIZE, 0, -0.5, 0, COLORS.grass);
+    const groundSize = SIZE;
+    const wallThickness = 1;
+    this._checkerBase(groundSize, 1, groundSize, 0, -0.5, 0, COLORS.grass);
     const grass = this._mesh(this.resources.checkerGrass(0, 0, SIZE, SIZE), this.resources.vertexMaterial(), 0, 0.002, 0);
     grass.name = 'groundCheckerGrass';
     grass.castShadow = false;
-    const edge = SIZE / 2;
-    this._box(SIZE, 3, 1, 0, 1.5, -edge, COLORS.border, false);
-    this._box(SIZE, 3, 1, 0, 1.5, edge, COLORS.border, false);
-    this._box(1, 3, SIZE, -edge, 1.5, 0, COLORS.border, false);
-    this._box(1, 3, SIZE, edge, 1.5, 0, COLORS.border, false);
+    const edge = groundSize / 2;
+    this._box(groundSize, 3, wallThickness, 0, 1.5, -edge, COLORS.border, false);
+    this._box(groundSize, 3, wallThickness, 0, 1.5, edge, COLORS.border, false);
+    this._box(wallThickness, 3, groundSize, -edge, 1.5, 0, COLORS.border, false);
+    this._box(wallThickness, 3, groundSize, edge, 1.5, 0, COLORS.border, false);
 
     // A modest northeast bluff with a grassy cap. The center/spawn stays open.
-    this._box(18, 3.6, 14, 24, 1.8, -23, COLORS.cliff);
-    const cap = this._checkerBase(18, 0.4, 14, 24, 3.8, -23, COLORS.cliff);
+    const cliff = { width: 18, depth: 14, centerX: 24, centerZ: -23, top: 4, wallHeight: 3.6, capHeight: 0.4 };
+    this._box(cliff.width, cliff.wallHeight, cliff.depth, cliff.centerX, cliff.wallHeight / 2, cliff.centerZ, COLORS.cliff);
+    const cap = this._checkerBase(cliff.width, cliff.capHeight, cliff.depth, cliff.centerX,
+      cliff.top - cliff.capHeight / 2, cliff.centerZ, COLORS.cliff);
     this._terrainDetails(cap);
     // Broad 0.25-high steps are below the player's existing autostep limit.
     // Each touches the next, giving a walkable route up to the 4-high grass top.
-    for (let i = 0; i < 16; i++) {
-      const height = (i + 1) * 0.25;
-      this._box(4, height, 1.25, 24, height / 2, 3.375 - i * 1.25, COLORS.teal);
+    const staircase = { steps: 16, width: 4, treadDepth: 1.25, rise: 0.25, centerX: 24, firstCenterZ: 3.375 };
+    for (let i = 0; i < staircase.steps; i++) {
+      const height = (i + 1) * staircase.rise;
+      this._box(staircase.width, height, staircase.treadDepth, staircase.centerX, height / 2,
+        staircase.firstCenterZ - i * staircase.treadDepth, COLORS.teal);
     }
 
-    this._box(4, 0.5, 4, -18, 0.75, -14, COLORS.teal);
-    this._box(4, 0.5, 4, -22, 1.5, -18, COLORS.yellow);
-    this._box(4, 0.5, 4, -25, 2.25, -22, COLORS.teal);
+    const platforms = [
+      { x: -18, z: -14, width: 4, depth: 4, height: 0.5, centerY: 0.75, color: COLORS.teal },
+      { x: -22, z: -18, width: 4, depth: 4, height: 0.5, centerY: 1.5, color: COLORS.yellow },
+      { x: -25, z: -22, width: 4, depth: 4, height: 0.5, centerY: 2.25, color: COLORS.teal },
+    ];
+    for (const platform of platforms) this._box(platform.width, platform.height, platform.depth,
+      platform.x, platform.centerY, platform.z, platform.color);
 
     for (const [x, z, size] of [[-30, -28, 1], [-38, 18, 1.15], [32, 24, 0.9], [26, -25, 0.85]]) {
       this._tree(x, z, size, x === 26 ? 4 : 0);
@@ -175,9 +207,98 @@ export class ChallengeLevel1 {
         const body = this.physics.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x, mesh.position.y, z).setRotation(mesh.quaternion));
         this.physics.world.createCollider(RAPIER.ColliderDesc.convexHull(vertices).setFriction(0.9), body);
         this.physicsBodies.push(body);
+        let footprintRadius = 0;
+        const attribute = mesh.geometry.attributes.position;
+        const point = new THREE.Vector3();
+        for (let index = 0; index < attribute.count; index++) {
+          point.fromBufferAttribute(attribute, index).multiply(mesh.scale).applyQuaternion(mesh.quaternion);
+          footprintRadius = Math.max(footprintRadius, Math.hypot(point.x, point.z));
+        }
+        this.navObstacles.push({ id: `rock-${x}-${z}-${size}`, type: 'circle', x, z, radius: footprintRadius,
+          minY: mesh.position.y - size * 0.4, maxY: mesh.position.y + size * 0.4 });
       }
     }
     this._sceneryDetails();
+
+    const stairMinZ = staircase.firstCenterZ - staircase.treadDepth / 2 - (staircase.steps - 1) * staircase.treadDepth;
+    const stairMaxZ = staircase.firstCenterZ + staircase.treadDepth / 2;
+    const stairMinX = staircase.centerX - staircase.width / 2;
+    const stairMaxX = staircase.centerX + staircase.width / 2;
+    const cliffMinX = cliff.centerX - cliff.width / 2;
+    const cliffMaxX = cliff.centerX + cliff.width / 2;
+    const cliffMinZ = cliff.centerZ - cliff.depth / 2;
+    const cliffMaxZ = cliff.centerZ + cliff.depth / 2;
+    const stairSafeMinX = stairMinX + PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+    const stairSafeMaxX = stairMaxX - PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+    const cliffInset = PROCEDURAL_NAV_CLEARANCE.elevatedEdge;
+    const obstacles = [...this.navObstacles, ...platforms.map((platform, index) => ({
+      id: `platform-${index}`, type: 'rectangle', minY: 0,
+      maxY: platform.centerY + platform.height / 2, bounds: {
+        minX: platform.x - platform.width / 2, maxX: platform.x + platform.width / 2,
+        minZ: platform.z - platform.depth / 2, maxZ: platform.z + platform.depth / 2,
+      },
+    }))];
+    const platformClearance = PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+    const platformHull = convexHull(platforms.flatMap(platform => [
+      [platform.x - platform.width / 2 - platformClearance, platform.z - platform.depth / 2 - platformClearance],
+      [platform.x - platform.width / 2 - platformClearance, platform.z + platform.depth / 2 + platformClearance],
+      [platform.x + platform.width / 2 + platformClearance, platform.z - platform.depth / 2 - platformClearance],
+      [platform.x + platform.width / 2 + platformClearance, platform.z + platform.depth / 2 + platformClearance],
+    ]));
+    const cliffAndStairsFootprint = [
+      [cliffMinX, cliffMinZ], [cliffMaxX, cliffMinZ], [cliffMaxX, cliffMaxZ],
+      [stairMaxX, cliffMaxZ], [stairMaxX, stairMaxZ], [stairMinX, stairMaxZ],
+      [stairMinX, cliffMaxZ], [cliffMinX, cliffMaxZ],
+    ];
+    const layout = {
+      obstacles,
+      surfaces: [
+        {
+          id: 'ground', type: 'ground', bounds: {
+            minX: -edge + wallThickness / 2, maxX: edge - wallThickness / 2,
+            minZ: -edge + wallThickness / 2, maxZ: edge - wallThickness / 2,
+          },
+          edgeClearance: PROCEDURAL_NAV_CLEARANCE.boundaryWall,
+          cutouts: [
+            { kind: 'polygon', points: cliffAndStairsFootprint },
+            { kind: 'polygon', points: platformHull },
+          ],
+          obstacleIds: obstacles.filter(item => item.surfaceType !== 'elevated'
+            && (item.id.startsWith('tree-') || item.id.startsWith('rock-'))).map(item => item.id),
+        },
+        {
+          id: 'cliff', type: 'elevated', polygon: [
+            [cliffMinX + cliffInset, cliffMinZ + cliffInset], [cliffMaxX - cliffInset, cliffMinZ + cliffInset],
+            [cliffMaxX - cliffInset, cliffMaxZ - cliffInset], [stairSafeMaxX, cliffMaxZ - cliffInset],
+            [stairSafeMaxX, cliffMaxZ], [stairSafeMinX, cliffMaxZ],
+            [stairSafeMinX, cliffMaxZ - cliffInset], [cliffMinX + cliffInset, cliffMaxZ - cliffInset],
+          ], height: cliff.top,
+          obstacleIds: obstacles.filter(item => item.surfaceType === 'elevated').map(item => item.id),
+        },
+      ],
+      connections: [{
+        id: 'staircase', type: 'staircase', polygon: [
+          [stairMinX, stairMaxZ], [stairMaxX, stairMaxZ],
+          [stairSafeMaxX, stairMaxZ - 0.6], [stairSafeMaxX, stairMinZ],
+          [stairSafeMinX, stairMinZ], [stairSafeMinX, stairMaxZ - 0.6],
+        ],
+        slope: cliff.top / (stairMaxZ - stairMinZ),
+        heightAt: z => cliff.top * (stairMaxZ - z) / (stairMaxZ - stairMinZ),
+      }],
+    };
+    const generated = new ProceduralNavMeshGenerator().generate({
+      ...layout,
+      dropLinks: true,
+      dropBlockers: [{ id: 'stage1-cliff-volume', type: 'box',
+        bounds: { minX: cliffMinX, maxX: cliffMaxX, minZ: cliffMinZ, maxZ: cliffMaxZ,
+          minY: 0, maxY: cliff.top } }],
+    });
+    this.navigationRoot = generated.root;
+    this.navigationStats = generated.stats;
+    this.navigationClearances = generated.clearances;
+    this.scene.add(this.navigationRoot);
+    this.navigation = new NavigationManager(this.navigationRoot, { pointTolerance: 0.0005, verticalTolerance: 0.75 });
+    this.navigationStats.connectedComponentCount = this.navigation.getConnectedComponentCount();
   }
 
   _tree(x, z, size, groundY) {
@@ -192,9 +313,21 @@ export class ChallengeLevel1 {
     const body = this.physics.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x, groundY + 1.5 * size, z));
     this.physics.world.createCollider(RAPIER.ColliderDesc.cylinder(1.5 * size, 0.4 * size).setFriction(0.9), body);
     this.physicsBodies.push(body);
+    this.navObstacles.push({ id: `tree-${x}-${z}-${size}`, type: 'circle', x, z, radius: 0.4 * size,
+      minY: groundY, maxY: groundY + 3 * size,
+      surfaceType: groundY > 0 ? 'elevated' : 'ground' });
   }
 
   clear() {
+    this.navigation?.clear();
+    this.navigation = null;
+    if (this.navigationRoot) {
+      this.scene.remove(this.navigationRoot);
+      this.navigationRoot.traverse(object => {
+        if (object.isMesh) { object.geometry.dispose(); object.material.dispose(); }
+      });
+      this.navigationRoot = null;
+    }
     for (const mesh of this.meshes) {
       this.scene.remove(mesh);
       // Per-level instance buffers are private; geometry/materials stay cached.
@@ -204,6 +337,9 @@ export class ChallengeLevel1 {
     this.meshes = [];
     this.physicsBodies = [];
     this.cloudDescriptors = null;
+    this.navObstacles = [];
+    this.navigationStats = null;
+    this.navigationClearances = null;
     // All geometry/materials belong to EnvironmentResources and survive unload.
   }
 }

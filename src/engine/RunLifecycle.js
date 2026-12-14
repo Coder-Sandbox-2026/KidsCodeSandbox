@@ -1,5 +1,6 @@
 /** Application-owned generations. This guards the game API, not browser globals. */
 import { createLoopGuard, instrumentLoops } from './loopGuard.js';
+import { annotateWaypointNames } from './waypointNameTransform.js';
 
 export class RunCancelledError extends Error {
   constructor() {
@@ -113,26 +114,44 @@ class StudentRun {
     if (this.targets.has(value)) return value;
     if (this.views.has(value)) return this.views.get(value);
     const methods = new Map();
-    const proxy = new Proxy(value, {
-      get: (target, key) => {
+    const needsFacade = Reflect.ownKeys(value).some(key => {
+      const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
+      return descriptor && !descriptor.configurable && 'value' in descriptor
+        && descriptor.writable === false && typeof descriptor.value === 'function';
+    });
+    const proxyTarget = needsFacade ? Object.create(Object.getPrototypeOf(value)) : value;
+    const proxy = new Proxy(proxyTarget, {
+      get: (_target, key) => {
         this.assertActive();
-        const member = Reflect.get(target, key, target);
+        const member = Reflect.get(value, key, value);
         if (typeof member !== 'function') return this.view(member);
-        if (!methods.has(member)) methods.set(member, this.bind(member, target));
+        if (!methods.has(member)) methods.set(member, this.bind(member, value));
         return methods.get(member);
       },
-      set: (target, key, next) => {
+      set: (_target, key, next) => {
         this.assertActive();
-        return Reflect.set(target, key, this.argument(next), target);
+        return Reflect.set(value, key, this.argument(next), value);
       },
       defineProperty: (target, key, descriptor) => {
         this.assertActive();
-        return Reflect.defineProperty(target, key, descriptor);
+        if (needsFacade && descriptor.configurable !== true) return false;
+        return Reflect.defineProperty(value, key, descriptor);
       },
-      deleteProperty: (target, key) => {
+      deleteProperty: (_target, key) => {
         this.assertActive();
-        return Reflect.deleteProperty(target, key);
+        return Reflect.deleteProperty(value, key);
       },
+      ...(needsFacade ? {
+        has: (_target, key) => { this.assertActive(); return Reflect.has(value, key); },
+        ownKeys: () => { this.assertActive(); return Reflect.ownKeys(value); },
+        getOwnPropertyDescriptor: (_target, key) => {
+          this.assertActive();
+          const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
+          return descriptor ? { ...descriptor, configurable: true } : undefined;
+        },
+        preventExtensions: () => false,
+        setPrototypeOf: () => false,
+      } : {}),
     });
     this.views.set(value, proxy);
     this.targets.set(proxy, value);
@@ -144,13 +163,22 @@ class StudentRun {
     try {
       this.assertActive();
       const loopGuardName = '__kidsCodeLoopTick';
-      const guardedCode = instrumentLoops(code, loopGuardName);
+      const waypointNameHelper = `__$kidsWaypointName_${this.id}_internal`;
+      const namedCode = annotateWaypointNames(code, waypointNameHelper);
+      const guardedCode = instrumentLoops(namedCode, loopGuardName);
+      const executionScope = {
+        ...scope,
+        [waypointNameHelper]: (waypoint, name) => {
+          if (waypoint && typeof waypoint === 'object') waypoint.displayName = name;
+          return waypoint;
+        },
+      };
       const execute = new Function(
         loopGuardName,
-        ...Object.keys(scope),
+        ...Object.keys(executionScope),
         `"use strict"; return (async () => {\n${guardedCode}\n})();`
       );
-      await execute(createLoopGuard(), ...Object.values(scope));
+      await execute(createLoopGuard(), ...Object.values(executionScope));
       if (this.active) success?.();
     } catch (cause) {
       if (this.active && !(cause instanceof RunCancelledError)) error?.(cause);

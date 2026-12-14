@@ -16,39 +16,61 @@ import {
 } from './apiCompletions.js';
 import { buildCompletion, completionSourceContext, wordRangeFromMonaco, optionContext, currentPositionText, withCurrentPosition, globalNameMatchRank } from './completionEngine.js';
 import { buildHover } from './hoverDocs.js';
+import { latestReceiverAssignment } from './receiverAnalysis.js';
 
-const RED_KEY_MEMBER_DOCS = MEMBER_DOCS.filter(item => item.label === 'onCollision');
+const REGISTERED_PROVIDERS = new WeakMap();
 
-function regexEscape(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Resolve member names through Monaco's existing TypeScript language service. */
+export function createMonacoMemberNameResolver(getJavaScriptWorker, getInferenceModel) {
+  let workerFactoryPromise;
+  let inferenceQueue = Promise.resolve();
+  return async (model, position, token, range) => {
+    if (typeof getJavaScriptWorker !== 'function' || !model?.uri || !model.getOffsetAt) return null;
+    try {
+      workerFactoryPromise ??= Promise.resolve(getJavaScriptWorker()).catch(() => null);
+      const workerFactory = await workerFactoryPromise;
+      if (!workerFactory || token?.isCancellationRequested) return null;
+      const worker = await workerFactory(model.uri);
+      if (!worker || token?.isCancellationRequested) return null;
+      const result = await worker.getCompletionsAtPosition(
+        model.uri.toString(), model.getOffsetAt(position),
+      );
+      if (token?.isCancellationRequested) return null;
+      const names = new Set((result?.entries ?? []).map(entry => entry.name)
+        .filter(name => typeof name === 'string'));
+      const reassignment = latestReceiverAssignment(model, position, range);
+      if (!reassignment || typeof getInferenceModel !== 'function') return names;
+
+      const inferenceTask = inferenceQueue.then(async () => {
+        if (token?.isCancellationRequested) return null;
+        const inferenceModel = getInferenceModel();
+        if (!inferenceModel?.setValue || !inferenceModel.uri) return new Set();
+        const syntheticPrefix = `(${reassignment.rightText}).`;
+        const source = model.getValue();
+        inferenceModel.setValue(source.slice(0, reassignment.receiverStart)
+          + syntheticPrefix + source.slice(reassignment.memberEnd));
+        if (token?.isCancellationRequested) return null;
+        const inferenceWorker = await workerFactory(inferenceModel.uri);
+        const inferencePosition = reassignment.receiverStart + syntheticPrefix.length;
+        const inferred = await inferenceWorker?.getCompletionsAtPosition(
+          inferenceModel.uri.toString(), inferencePosition,
+        );
+        if (token?.isCancellationRequested) return null;
+        return new Set((inferred?.entries ?? []).map(entry => entry.name)
+          .filter(name => typeof name === 'string'));
+      });
+      inferenceQueue = inferenceTask.then(() => undefined, () => undefined);
+      return inferenceTask;
+    } catch {
+      // An unresolved receiver must not fall back to the mixed member catalog.
+      return null;
+    }
+  };
 }
 
-/** Resolve a small, intentionally conservative chain of local assignments. */
-function assignedExpression(name, source) {
-  if (!name) return null;
-  const pattern = new RegExp(`\\b(?:const|let|var)\\s+${regexEscape(name)}\\s*=\\s*([^;\\n]+)`, 'g');
-  let expression = null;
-  for (const match of source.matchAll(pattern)) expression = match[1].trim();
-  return expression;
-}
-
-function isKeyExpression(expression, source, seen = new Set()) {
-  const value = String(expression ?? '').trim().replace(/;$/, '').trim();
-  if (/^(?:findKey(?:Red|Green|Yellow|Blue)|key(?:Red|Green|Yellow|Blue))\s*\(\s*\)\s*(?:\?\.)?$/.test(value)) return true;
-  if (!/^[A-Za-z_$][\w$]*$/.test(value) || seen.has(value)) return false;
-  seen.add(value);
-  return isKeyExpression(assignedExpression(value, source, seen), source, seen);
-}
-
-/** Return the member catalog for a receiver immediately before its dot. */
-export function memberDocsForSource(source) {
-  const text = String(source ?? '');
-  if (/(?:findKey(?:Red|Green|Yellow|Blue)|key(?:Red|Green|Yellow|Blue))\s*\(\s*\)\s*\?\.\s*$/.test(text)) return RED_KEY_MEMBER_DOCS;
-  const owner = text.match(/(?:^|[^\w$])([A-Za-z_$][\w$]*)\s*\.\s*$/)?.[1];
-  if (!owner) return null;
-  return isKeyExpression(assignedExpression(owner, text), text)
-    ? RED_KEY_MEMBER_DOCS
-    : null;
+function isMemberCompletionContext(source) {
+  const context = completionSourceContext(source);
+  return Boolean(context && /(?:\?\.|\.)\s*[\w$]*$/.test(context.masked));
 }
 
 /** Keep Monaco's document words out of authoritative API property lists. */
@@ -62,8 +84,9 @@ export function bindOptionSuggestionScope(editor) {
       startLineNumber: 1, startColumn: 1,
       endLineNumber: position.lineNumber, endColumn: position.column,
     }) : null;
-    // An empty list still identifies the property context: never use word fallback.
-    const next = source != null && optionContext(source, API_DOCS, PLAYER_DOCS) !== null;
+    // API option/member lists are authoritative; never mix in document words.
+    const next = source != null && (optionContext(source, API_DOCS, PLAYER_DOCS) !== null
+      || isMemberCompletionContext(source));
     if (next !== exclusive) {
       exclusive = next;
       editor.updateOptions({ wordBasedSuggestions: exclusive ? 'off' : normal });
@@ -75,7 +98,31 @@ export function bindOptionSuggestionScope(editor) {
   update();
 }
 
-export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
+export function registerAutocomplete(monaco, options = {}) {
+  const languages = monaco.languages;
+  let state = REGISTERED_PROVIDERS.get(languages);
+  if (state) {
+    state.options = options;
+    const languageServiceResolver = options.resolveTypeNames
+      ?? (options.getJavaScriptWorker
+        ? createMonacoMemberNameResolver(options.getJavaScriptWorker, options.getInferenceModel)
+        : state.resolveTypeNames);
+    state.resolveTypeNames = languageServiceResolver;
+    state.resolveMemberNames = options.resolveMemberNames ?? languageServiceResolver;
+    state.resolveOptionNames = options.resolveOptionNames ?? languageServiceResolver;
+    return state;
+  }
+  const languageServiceResolver = options.resolveTypeNames
+    ?? (options.getJavaScriptWorker
+      ? createMonacoMemberNameResolver(options.getJavaScriptWorker, options.getInferenceModel)
+      : null);
+  state = {
+    options,
+    resolveTypeNames: languageServiceResolver,
+    resolveMemberNames: options.resolveMemberNames ?? languageServiceResolver,
+    resolveOptionNames: options.resolveOptionNames ?? languageServiceResolver,
+  };
+  REGISTERED_PROVIDERS.set(languages, state);
   const kindMap = {
     Function: monaco.languages.CompletionItemKind.Function,
     Method: monaco.languages.CompletionItemKind.Method,
@@ -84,17 +131,26 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
   };
 
   function toSuggestion(item, range, monacoApi, line, playerPosition) {
+    const { getPlayerPosition, getWaypointPositionCommandId, getDronePositionCommandId } = state.options;
     const built = buildCompletion(item, {
       level: appSettings.get('codeCoach'),
       line,
       wordStartColumn: range.startColumn,
       wordEndColumn: range.endColumn,
     });
-    return {
+    const waypointPositionCompletion = item.currentPositionAtAccept === true;
+    const dronePositionCompletion = item.currentDronePositionAtAccept === true
+      || item.completion?.currentDronePositionAtAccept === true;
+    const liveWaypointPosition = waypointPositionCompletion ? currentPositionText(getPlayerPosition, 2) : null;
+    const suggestion = {
       label: item.label,
       kind: kindMap[item.kind] || monacoApi.languages.CompletionItemKind.Function,
-      insertText: withCurrentPosition(built.insertText, playerPosition),
-      insertTextRules: built.isSnippet
+      insertText: dronePositionCompletion
+        ? 'createDrone({\n\tposition: [0, 2, 5],\n\tchase: false,\n\tattack: false,\n\tcapture: false,\n\trange: 10\n})'
+        : waypointPositionCompletion
+        ? `${item.label}(${liveWaypointPosition?.slice(1, -1) ?? '0, 0, 0'})`
+        : withCurrentPosition(built.insertText, playerPosition),
+      insertTextRules: !waypointPositionCompletion && !dronePositionCompletion && built.isSnippet
         ? monacoApi.languages.CompletionItemInsertTextRule.InsertAsSnippet
         : undefined,
       detail: item.detail,
@@ -103,11 +159,17 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
       sortText: '0' + item.label,
       filterText: item.label,
     };
+    const commandId = dronePositionCompletion ? getDronePositionCommandId?.()
+      : waypointPositionCompletion ? getWaypointPositionCommandId?.() : null;
+    if (commandId) suggestion.command = { id: commandId };
+    return suggestion;
   }
 
-  monaco.languages.registerCompletionItemProvider('javascript', {
+  const completionRegistration = languages.registerCompletionItemProvider('javascript', {
     triggerCharacters: ['.', '{'],
-    provideCompletionItems(model, position) {
+    provideCompletionItems(model, position, _context, token) {
+      const { getPlayerPosition, getDroneSpawnPosition, getWaypointPositionCommandId,
+        getDronePositionCommandId } = state.options;
       const range = wordRangeFromMonaco(model, position);
       const lineContent = model.getLineContent(position.lineNumber);
       const source = model.getValueInRange({
@@ -124,7 +186,10 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
       const playerPosition = currentPositionText(getPlayerPosition);
       const options = optionContext(source, API_DOCS, PLAYER_DOCS);
       if (options) {
-        return { incomplete: true, suggestions: options.filter(option => matches(option.name)).map(option => {
+        const buildOptionSuggestions = names => {
+          if (!(names instanceof Set) || token?.isCancellationRequested) return { suggestions: [] };
+          return { incomplete: true, suggestions: options
+            .filter(option => names.has(option.name) && matches(option.name)).map(option => {
           let value = option.name === 'position' && playerPosition ? playerPosition : option.example;
           if (option.name === 'position' && playerPosition && option.playerYOffset) {
             const p = JSON.parse(playerPosition);
@@ -142,7 +207,13 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
             sortText: '0' + option.name,
             filterText: option.name,
           };
-        }) };
+          }) };
+        };
+        if (typeof state.resolveOptionNames !== 'function') return { suggestions: [] };
+        const names = state.resolveOptionNames(model, position, token, range);
+        return names && typeof names.then === 'function'
+          ? names.then(buildOptionSuggestions)
+          : buildOptionSuggestions(names);
       }
       const beforeWord = context.masked.slice(0, source.length - prefix.length);
       // Objects and arrays contain keys/values, not global API identifiers.
@@ -157,21 +228,20 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
       });
       if (inValue) return { suggestions: [] };
       if (/\.\s*$/.test(beforeWord)) {
-        const owner = beforeWord.match(/(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*\.\s*$/)?.[1];
-        let docs = owner === 'console' ? CONSOLE_DOCS : owner === 'player' ? PLAYER_DOCS : null;
-        const redKeyDocs = memberDocsForSource(beforeWord);
-        if (redKeyDocs) docs = redKeyDocs;
-        if (owner && !docs) {
-          // Infer only directly assigned API results; unknown receivers belong to Monaco.
-          const assignments = [...context.masked.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*([\w$]+)\s*\(/g)];
-          const factory = assignments.filter(match => match[1] === owner).at(-1)?.[2];
-          const entry = API_DOCS.find(item => item.label === factory);
-          if (entry?.label === 'findPlayer') docs = PLAYER_DOCS;
-          else if (entry?.label?.match(/^findDoor(Red|Green|Yellow|Blue)$/)) docs = MEMBER_DOCS.filter(item => item.label === 'lockDoor');
-          else if (entry && (entry.label.startsWith('create') || entry.label === 'findObject')) docs = MEMBER_DOCS;
-        }
-        return { incomplete: true, suggestions: (docs || []).filter(item => matches(item.label))
-          .map(item => toSuggestion(item, range, monaco, lineContent, playerPosition)) };
+        if (typeof state.resolveMemberNames !== 'function') return { suggestions: [] };
+        const buildMemberSuggestions = names => {
+          if (!(names instanceof Set) || token?.isCancellationRequested) return { suggestions: [] };
+          const unique = new Map();
+          for (const item of [...MEMBER_DOCS, ...PLAYER_DOCS, ...CONSOLE_DOCS]) {
+            if (!names.has(item.label) || !matches(item.label) || unique.has(item.label)) continue;
+            unique.set(item.label, toSuggestion(item, range, monaco, lineContent, playerPosition));
+          }
+          return { incomplete: true, suggestions: [...unique.values()] };
+        };
+        const names = state.resolveMemberNames(model, position, token, range);
+        return names && typeof names.then === 'function'
+          ? names.then(buildMemberSuggestions)
+          : buildMemberSuggestions(names);
       }
 
       // The next typed word may belong to an options object. Ask Monaco to
@@ -190,7 +260,7 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
     },
   });
 
-  monaco.languages.registerHoverProvider('javascript', {
+  const hoverRegistration = languages.registerHoverProvider('javascript', {
     provideHover(model, position, _token, context) {
       const word = model.getWordAtPosition(position);
       if (!word) return null;
@@ -205,4 +275,6 @@ export function registerAutocomplete(monaco, { getPlayerPosition } = {}) {
       };
     },
   });
+  state.disposables = [completionRegistration, hoverRegistration];
+  return state;
 }

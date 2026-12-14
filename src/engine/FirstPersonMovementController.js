@@ -19,20 +19,6 @@ const SWIM_MAX_DOWN_SPEED = 3;
 const SWIM_MAX_UP_SPEED = 4;
 const SWIM_BOOST = 2.2;
 
-function sameRapierHandle(first, second) {
-  if (!first || !second) return false;
-  const firstHandle = typeof first === 'number' ? first : first.handle;
-  const secondHandle = typeof second === 'number' ? second : second.handle;
-  return firstHandle !== undefined && secondHandle !== undefined
-    && firstHandle === secondHandle;
-}
-
-function isExcludedCollider(collider, excluded) {
-  if (!collider || !excluded) return false;
-  if (sameRapierHandle(collider, excluded)) return true;
-  return sameRapierHandle(collider.parent?.(), excluded.parent?.());
-}
-
 export class FirstPersonMovementController {
   /**
    * @param {object} opts
@@ -50,16 +36,21 @@ export class FirstPersonMovementController {
     this.velocity = new THREE.Vector3();
     this.horizVelocity = new THREE.Vector3();
     this.knockbackVelocity = new THREE.Vector3();
+    this.tornadoVelocity = new THREE.Vector3();
+    this.tornadoVelocityDamping = 1.1;
+    this.lastTornadoVelocityDamping = { x: 0, z: 0 };
     this.lastInputMovement = new THREE.Vector3();
     this.lastFilteredInputMovement = new THREE.Vector3();
-    this.droneContactNormal = new THREE.Vector3();
-    this.droneContactActive = false;
+    this.characterCollisionSystem = null;
+    this.characterRegistration = null;
     this.grounded = false;
     this._jumpsUsed = 0;
     this._justJumped = false;
     this._contactHandles = new Set();
     this._newContactHandles = [];
     this.activeWaterVolume = null;
+    this.externalMovementAuthority = 1;
+    this.suppressGroundAdhesion = false;
     // Temporary Level 13 diagnostic input. ChallengeLevel13 consumes this
     // snapshot only when a door contact is present and limits console output.
     this.contactDiagnosticEnabled = false;
@@ -104,9 +95,11 @@ export class FirstPersonMovementController {
     }
     if (wish.lengthSq() > 1) wish.normalize();
 
+    wish.multiplyScalar(this.externalMovementAuthority);
+
     const moveDir = wish.clone();
     this.lastInputMovement.copy(moveDir);
-    const filteredMoveDir = this._filterDroneContactMovement(moveDir.clone());
+    const filteredMoveDir = moveDir;
     this.lastFilteredInputMovement.copy(filteredMoveDir);
     const walkSpeed = settings.walkSpeed * (swimming ? SWIM_SPEED_SCALE : 1);
     const targetHoriz = filteredMoveDir.clone().multiplyScalar(walkSpeed);
@@ -114,8 +107,6 @@ export class FirstPersonMovementController {
       targetHoriz.multiplyScalar(settings.airControl);
     }
 
-    const currentHoriz = this._filterDroneContactMovement(this.horizVelocity.clone());
-    this.horizVelocity.copy(currentHoriz);
     const hasWish = filteredMoveDir.lengthSq() > 0.0001;
     const rate = swimming
       ? (hasWish ? 6 : 10) * dt
@@ -129,8 +120,12 @@ export class FirstPersonMovementController {
       if (swimJump) this.velocity.y = Math.max(this.velocity.y, SWIM_BOOST);
     }
 
-    const move = this.horizVelocity.clone().add(this.knockbackVelocity).multiplyScalar(dt);
+    const move = this.horizVelocity.clone().add(this.knockbackVelocity).add(this.tornadoVelocity).multiplyScalar(dt);
     this.knockbackVelocity.multiplyScalar(Math.exp(-(swimming ? 7 : 4) * dt));
+    const tornadoDamping = Math.exp(-Math.max(0, this.tornadoVelocityDamping) * dt);
+    this.lastTornadoVelocityDamping.x = this.tornadoVelocity.x * (1 - tornadoDamping);
+    this.lastTornadoVelocityDamping.z = this.tornadoVelocity.z * (1 - tornadoDamping);
+    this.tornadoVelocity.multiplyScalar(tornadoDamping);
 
     if (swimming) {
       const surfaceY = this.activeWaterVolume.getSurfaceHeight(pos.x, pos.z);
@@ -149,11 +144,20 @@ export class FirstPersonMovementController {
 
     // Walk through sensors (collectibles) so they detect the player without blocking.
     const filter = this.physics.RAPIER.QueryFilterFlags.EXCLUDE_SENSORS;
-    this.controller.computeColliderMovement(
-      this.collider,
-      { x: move.x, y: move.y, z: move.z },
-      filter
+    this.controller.enableSnapToGround(this.suppressGroundAdhesion ? 0 : 0.3);
+    const query = this.characterCollisionSystem?.resolveMovement?.(
+      this.characterRegistration,
+      move,
+      this.controller,
+      { dt, avoidance: false },
     );
+    if (!query) {
+      this.controller.computeColliderMovement(
+        this.collider,
+        { x: move.x, y: move.y, z: move.z },
+        filter,
+      );
+    }
     const corrected = this.controller.computedMovement();
     this.lastMovementContactSnapshot = null;
     if (this.contactDiagnosticEnabled) {
@@ -223,79 +227,28 @@ export class FirstPersonMovementController {
     this.velocity.y += velocity.y;
   }
 
-  /**
-   * DroneA publishes a normal pointing from its body toward the player.
-   * Only player-controlled horizontal motion into that normal is removed.
-   */
-  _filterDroneContactMovement(movement) {
-    if (!this.droneContactActive || this.droneContactNormal.lengthSq() <= 1e-10) return movement;
-    const inward = movement.dot(this.droneContactNormal);
-    if (inward < 0) movement.addScaledVector(this.droneContactNormal, -inward);
-    return movement;
-  }
-
-  setDroneContact(active, normal = null) {
-    this.droneContactActive = Boolean(active);
-    if (normal) this.droneContactNormal.copy(normal).setY(0).normalize();
-    else this.droneContactNormal.set(0, 0, 0);
-    if (!this.droneContactActive) this.droneContactNormal.set(0, 0, 0);
-  }
-
-  _computeExternalMovement(delta, { excludeCollider = null } = {}) {
-    const requested = { x: delta.x, y: delta.y ?? 0, z: delta.z };
-    this.controller.computeColliderMovement(
-      this.collider,
-      requested,
-      this.physics.RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
-      undefined,
-      excludeCollider ? collider => !isExcludedCollider(collider, excludeCollider) : undefined,
-    );
-    const corrected = this.controller.computedMovement();
-    const snapshot = {
-      requested: { x: requested.x, y: requested.y, z: requested.z },
-      corrected: { x: corrected.x, y: corrected.y, z: corrected.z },
-      contacts: [],
-    };
-    for (let i = 0; i < this.controller.numComputedCollisions(); i++) {
-      const collision = this.controller.computedCollision(i);
-      if (!collision?.collider) continue;
-      snapshot.contacts.push({
-        handle: collision.collider.handle,
-        bodyHandle: collision.collider.parent?.()?.handle,
-        normal: collision.normal1
-          ? [collision.normal1.x, collision.normal1.y, collision.normal1.z]
-          : [0, 0, 0],
-      });
+  /** Continuous external velocity input used by collision-aware force fields. */
+  addExternalAcceleration(acceleration, dt, { suppressGroundAdhesion = false } = {}) {
+    const step = Math.max(0, Number(dt) || 0);
+    this.suppressGroundAdhesion = Boolean(suppressGroundAdhesion && acceleration.y > 0.05);
+    this.tornadoVelocity.x += acceleration.x * step;
+    this.tornadoVelocity.z += acceleration.z * step;
+    this.velocity.y += acceleration.y * step;
+    if (acceleration.y > 0.05) {
+      this.grounded = false;
+      this._justJumped = true;
     }
-    this.lastMovementContactSnapshot = snapshot;
-    return {
-      movement: new THREE.Vector3(corrected.x, corrected.y, corrected.z),
-      snapshot,
-    };
   }
 
-  /** Query external movement without changing the player's transform. */
-  computeExternalMovement(delta, options = {}) {
-    return this._computeExternalMovement(delta, options);
+  /** Tornado ejection adds momentum without changing ordinary knockback drag. */
+  addTornadoVelocity(velocity) {
+    this.tornadoVelocity.x += velocity.x;
+    this.tornadoVelocity.z += velocity.z;
+    this.velocity.y += velocity.y;
   }
 
-  /** Commit movement returned by computeExternalMovement(). */
-  commitExternalMovement(movement) {
-    const pos = this.body.translation();
-    const next = {
-      x: pos.x + movement.x,
-      y: pos.y + movement.y,
-      z: pos.z + movement.z,
-    };
-    this.body.setNextKinematicTranslation(next);
-    this.body.setTranslation(next, true);
-    return new THREE.Vector3(movement.x, movement.y, movement.z);
-  }
-
-  /** Apply externally requested horizontal movement through the same character controller used by the player. */
-  applyExternalMovement(delta, options = {}) {
-    const result = this.computeExternalMovement(delta, options);
-    return this.commitExternalMovement(result.movement);
+  setExternalMovementAuthority(value = 1) {
+    this.externalMovementAuthority = Math.max(0, Math.min(1, Number(value) || 0));
   }
 
   get swimming() {
@@ -446,9 +399,15 @@ export class FirstPersonMovementController {
     this.velocity.set(0, 0, 0);
     this.horizVelocity.set(0, 0, 0);
     this.knockbackVelocity.set(0, 0, 0);
+    this.tornadoVelocity.set(0, 0, 0);
+    this.tornadoVelocityDamping = 1.1;
+    this.lastTornadoVelocityDamping.x = 0;
+    this.lastTornadoVelocityDamping.z = 0;
     this.grounded = false;
     this._jumpsUsed = 0;
     this._justJumped = false;
+    this.externalMovementAuthority = 1;
+    this.suppressGroundAdhesion = false;
     this._contactHandles.clear();
     this._newContactHandles = [];
     this.clearSwimming();

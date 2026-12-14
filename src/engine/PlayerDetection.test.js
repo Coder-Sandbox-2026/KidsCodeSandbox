@@ -91,6 +91,30 @@ test('player detection respects forward direction, range, FOV, and hysteresis', 
   assert.equal(f.detector.detectionState, DRONE_DETECTION_STATES.UNAWARE);
 });
 
+test('active chase visibility sees behind the Drone without changing initial detection or bypassing walls', async t => {
+  const f = await fixture();
+  t.after(() => cleanup(f));
+  f.player.setPlayerPosition([0, 1.4, -4]);
+  for (let i = 0; i < 6; i++) check(f);
+  assert.equal(f.detector.detectionState, DRONE_DETECTION_STATES.UNAWARE,
+    'the initial forward-facing detector must not acquire a Player behind it');
+
+  const activeChaseView = { range: 10, horizontalFOV: 360, verticalFOV: 60 };
+  assert.equal(f.detector.checkTargetVisibility(activeChaseView, null, f.player), true,
+    'the active-chase visibility probe should see an unobstructed Player behind the Drone');
+  assert.equal(f.detector.detectionState, DRONE_DETECTION_STATES.UNAWARE,
+    'the active-chase probe must not change initial detection state');
+
+  const wall = addFixedBox(f.physics, { x: 0, y: 1.4, z: -2, hx: 1, hy: 1, hz: 0.1 });
+  f.physics.world.step();
+  assert.equal(f.detector.checkTargetVisibility(activeChaseView, null, f.player), false,
+    'the active-chase probe must continue to honor solid occlusion');
+  f.physics.world.removeRigidBody(wall);
+  f.physics.world.step();
+  assert.equal(f.detector.checkTargetVisibility(activeChaseView, null, f.player), true,
+    'the Player becomes visible again once the occluder is removed');
+});
+
 test('solid fixed and dynamic bodies occlude the player, and moving them away reveals it', async t => {
   const f = await fixture();
   t.after(() => cleanup(f));

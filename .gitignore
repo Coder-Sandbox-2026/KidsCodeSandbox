@@ -40,7 +40,7 @@ pnpm-debug.log*
 .github/copilot-instructions.md
 
 # Accidental root-level shell output / local command artifacts.
-/$_
+/ $_
 /FETCH_HEAD
 /git
 
@@ -49,3 +49,8 @@ pnpm-debug.log*
 /src/assets/Levels/First Person/drone_test.bin
 /src/assets/Levels/First Person/stage13.gltf
 /src/assets/Levels/First Person/stage13.bin
+
+# Local imported model copies and conversion reports unused by the runtime.
+/src/assets/model/Drones/reports/
+/src/assets/model/Drones/textures/
+/src/assets/model/Horse/

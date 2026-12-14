@@ -211,11 +211,12 @@ export function completeLine(line, partialStart, item, level) {
 }
 
 /** Read only when generating insert text; documentation metadata stays static. */
-export function currentPositionText(getPosition) {
+export function currentPositionText(getPosition, precision = 1) {
   try {
     const p = getPosition?.();
     if (p && [p.x, p.y, p.z].every(Number.isFinite)) {
-      return '[' + [p.x, p.y, p.z].map(n => n.toFixed(1)).join(', ') + ']';
+      const digits = Number.isInteger(precision) ? Math.max(0, Math.min(6, precision)) : 1;
+      return '[' + [p.x, p.y, p.z].map(n => Number(n.toFixed(digits)).toFixed(digits)).join(', ') + ']';
     }
   } catch { /* The game may not be initialized yet. */ }
   return null;
@@ -223,6 +224,50 @@ export function currentPositionText(getPosition) {
 
 export function withCurrentPosition(text, position) {
   return position ? text.replace(/(\bposition\s*:\s*)\[[^\]\n]*\]/g, (_, prefix) => prefix + position) : text;
+}
+
+/** Update an accepted addPoint completion using the Player's position at command time. */
+export function replaceAcceptedWaypointPosition(editor, getPlayerPosition) {
+  const coordinates = currentPositionText(getPlayerPosition, 2);
+  const model = editor?.getModel?.();
+  const cursor = editor?.getPosition?.();
+  if (!coordinates || !model || !cursor) return false;
+  const beforeCursor = model.getValueInRange({
+    startLineNumber: cursor.lineNumber, startColumn: 1,
+    endLineNumber: cursor.lineNumber, endColumn: cursor.column,
+  });
+  const match = /\baddPoint\([^()\n]*\)$/.exec(beforeCursor);
+  if (!match) return false;
+  editor.executeEdits('waypoint-current-position', [{
+    range: { startLineNumber: cursor.lineNumber, startColumn: cursor.column - match[0].length,
+      endLineNumber: cursor.lineNumber, endColumn: cursor.column },
+    text: `addPoint(${coordinates.slice(1, -1)})`,
+  }]);
+  return true;
+}
+
+/** Replace the Drone scaffold with a fresh camera-forward position on acceptance. */
+export function replaceAcceptedDronePosition(editor, getDroneSpawnPosition) {
+  const coordinates = currentPositionText(getDroneSpawnPosition, 2);
+  const model = editor?.getModel?.();
+  const cursor = editor?.getPosition?.();
+  if (!coordinates || !model || !cursor) return false;
+  const beforeCursor = model.getValueInRange({
+    startLineNumber: Math.max(1, cursor.lineNumber - 8), startColumn: 1,
+    endLineNumber: cursor.lineNumber, endColumn: cursor.column,
+  });
+  const match = /createDrone\(\{[\s\S]*?position\s*:\s*\[[^\]]*\][\s\S]*?\}\)$/.exec(beforeCursor);
+  if (!match) return false;
+  const startOffset = beforeCursor.length - match[0].length;
+  const prefix = beforeCursor.slice(0, startOffset);
+  const startLine = Math.max(1, cursor.lineNumber - 8) + (prefix.match(/\n/g)?.length ?? 0);
+  const startColumn = prefix.includes('\n') ? prefix.length - prefix.lastIndexOf('\n') : prefix.length + 1;
+  const text = match[0].replace(/(position\s*:\s*)\[[^\]]*\]/, `$1${coordinates}`);
+  editor.executeEdits('drone-camera-forward-position', [{
+    range: { startLineNumber: startLine, startColumn, endLineNumber: cursor.lineNumber, endColumn: cursor.column },
+    text,
+  }]);
+  return true;
 }
 
 /** Lightweight lexical context shared by custom completions. */

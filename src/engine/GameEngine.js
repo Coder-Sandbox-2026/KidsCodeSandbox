@@ -23,6 +23,7 @@ import { GRAPHICS_PROFILES } from '../settings/graphicsProfiles.js';
 import { createModelFactories } from '../api/ModelFactory.js';
 import { isAccessibleLevelId } from '../config/levelAccess.js';
 import { Snowfall } from './Snowfall.js';
+import { StudentDroneManager } from './StudentDroneManager.js';
 
 export class GameEngine {
   constructor(container, { fpsDebug = false } = {}) {
@@ -33,11 +34,13 @@ export class GameEngine {
     this.fpsFrames = 0;
     this.runs = new RunLifecycle();
     this.audio = new AudioManager();
+    this.studentDrones = null;
 
     // Subsystems (initialized in init())
     this.renderer = null;
     this.sceneManager = null;
     this.physics = null;
+    this.characterCollisionSystem = null;
     this.models = null;
     this.player = null;
     this.level = null;
@@ -46,6 +49,8 @@ export class GameEngine {
     this.vfx = null;
     this.snowfall = null;
     this.caughtSequence = null;
+    this.characterCollisionDiagnosticsElement = null;
+    this._characterCollisionDiagnosticsElapsed = 0;
 
     // State
     this.running = false;
@@ -78,6 +83,7 @@ export class GameEngine {
     // Physics
     this.physics = new PhysicsManager();
     await this.physics.init();
+    this.characterCollisionSystem = this.physics.characterCollisionSystem;
 
     // 3D models (gold coin, cake, …) — loaded from the local assets folder
     this.models = new ModelLoader();
@@ -92,6 +98,7 @@ export class GameEngine {
       this.modelLoadError = err;
       console.warn('[models] Could not load 3D models from src/assets:', err);
     }
+    this.studentDrones = new StudentDroneManager(this);
 
     // Authored stages are prepared once; selecting/resetting them remains synchronous.
     await prepareChallengeLevel13({ modelLoader: this.models });
@@ -108,14 +115,19 @@ export class GameEngine {
     // Default level
     this.level = new DefaultLevel(this.sceneManager.scene, this.physics, this.environmentResources);
 
-    // Visual effects (ember explosion, typhoon, …)
+    // Visual effects (ember explosion, ThunderBolt, Tornado, …)
     this.vfx = new VFXManager(this);
+    await this.vfx.ready;
 
     // Crosshair
     const ch = document.createElement('div');
     ch.id = 'crosshair';
     this.container.appendChild(ch);
     this._createFpsDisplay();
+    if (typeof window !== 'undefined'
+      && new URLSearchParams(window.location.search).get('characterCollisionDebug') === '1') {
+      this.setCharacterCollisionDiagnosticsEnabled(true);
+    }
 
     // Object clicks: browser click → raycaster → GameObject._triggerClick
     this.container.addEventListener('click', this._onCanvasClick);
@@ -244,12 +256,16 @@ export class GameEngine {
 
     const dt = Math.min(this.clock.getDelta(), 0.05);
     this._updateFpsDisplay(dt);
+    this.characterCollisionSystem?.beginFrame();
 
     // Moving level objects must publish their next pose before the player
     // controller queries the world for this frame. Levels without moving
     // objects do not implement this optional hook.
     this.level?.updateBeforePhysics?.(dt);
     this.player.update(dt);
+    // Apply Tornado forces while Rapier still represents the previous pose,
+    // so these impulses participate in this frame's world step.
+    this.vfx?.updatePhysics(Math.min(dt, 1 / 30));
     this.physics.step(dt);
     this._dispatchCollisions();
     const frameId = ++this._frameId;
@@ -258,6 +274,8 @@ export class GameEngine {
       try { cb(dt); } catch (e) { /* swallow per-frame errors once */ }
     }
 
+    this.waypointManager?.update(dt);
+    this.studentDrones?.update(dt);
     this.vfx?.update(dt);
     this.level?.update?.(dt, frameId);
     this.caughtSequence?.update?.(dt);
@@ -268,7 +286,57 @@ export class GameEngine {
     const activeKeys = this.keys?.values?.() ?? [this.redKeys ?? []];
     for (const keys of activeKeys) for (const key of keys) key.updateRedKey(dt);
 
+    this._updateCharacterCollisionDiagnostics(dt);
+
     this.renderer.render(this.sceneManager.scene, this.sceneManager.camera);
+  }
+
+  setCharacterCollisionDiagnosticsEnabled(enabled) {
+    this.characterCollisionSystem?.setDiagnosticsEnabled(enabled);
+    if (!enabled) {
+      this.characterCollisionDiagnosticsElement?.remove();
+      this.characterCollisionDiagnosticsElement = null;
+      return;
+    }
+    if (!this.characterCollisionDiagnosticsElement && this.container && typeof document !== 'undefined') {
+      const view = document.createElement('pre');
+      view.setAttribute('aria-label', 'Character collision diagnostics');
+      Object.assign(view.style, {
+        position: 'absolute', left: '8px', top: '8px', zIndex: '20', margin: '0',
+        padding: '6px 8px', maxWidth: 'min(48vw, 600px)', maxHeight: '45vh',
+        overflow: 'hidden', color: '#d9f2ff', background: 'rgba(0, 12, 22, 0.78)',
+        font: '11px/1.35 monospace', whiteSpace: 'pre-wrap', pointerEvents: 'none',
+      });
+      this.container.appendChild(view);
+      this.characterCollisionDiagnosticsElement = view;
+    }
+  }
+
+  getCharacterCollisionDiagnostics() {
+    return this.characterCollisionSystem?.getDiagnostics?.() ?? null;
+  }
+
+  _updateCharacterCollisionDiagnostics(dt) {
+    const view = this.characterCollisionDiagnosticsElement;
+    if (!view) return;
+    this._characterCollisionDiagnosticsElapsed += Math.max(0, Number(dt) || 0);
+    if (this._characterCollisionDiagnosticsElapsed < 0.25) return;
+    this._characterCollisionDiagnosticsElapsed %= 0.25;
+    const snapshot = this.getCharacterCollisionDiagnostics();
+    if (!snapshot) {
+      view.textContent = 'Character collision diagnostics unavailable';
+      return;
+    }
+    const lines = [`Characters ${snapshot.characters.length} · overlaps ${snapshot.overlaps.length}`];
+    for (const character of snapshot.characters) {
+      const flag = character.avoidance ? (character.yielding ? 'yield' : 'avoid') : 'clear';
+      lines.push(`${character.id} p${character.priority} ${flag} n${character.nearbyCandidates}`
+        + ` i${character.intended.map(value => value.toFixed(2)).join(',')}`
+        + ` r${character.resolved.map(value => value.toFixed(2)).join(',')}`
+        + (character.blockage ? ` [${character.blockage}]` : ''));
+    }
+    if (snapshot.overlaps.length) lines.push(`Penetration: ${snapshot.overlaps.map(pair => pair.join('/')).join(', ')}`);
+    view.textContent = lines.join('\n');
   }
 
   _createFpsDisplay() {
@@ -370,6 +438,8 @@ export class GameEngine {
   clearUserObjects({ includeStageObjects = false } = {}) {
     this.audio.stopSfx();
     clearGoldStars(this);
+    this.waypointManager?.clear();
+    this.studentDrones?.clear();
     const roots = [...this.userMeshes];
     const retained = [];
     for (const obj of roots) {
@@ -395,6 +465,23 @@ export class GameEngine {
     this.userMeshes = retained;
     this.userUpdateCallbacks = [];
     this.vfx?.clear();
+  }
+
+  dispose() {
+    this.stop();
+    this.waypointManager?.dispose();
+    this.waypointManager = null;
+    this.studentDrones?.dispose();
+    this.studentDrones = null;
+    this.level?.clear?.();
+    this.player?.dispose?.();
+    this.characterCollisionSystem?.clear?.();
+    this.characterCollisionSystem = null;
+    this.characterCollisionDiagnosticsElement?.remove();
+    this.characterCollisionDiagnosticsElement = null;
+    this.physics?.world?.free?.();
+    this.renderer?.renderer?.dispose?.();
+    this.container?.removeEventListener?.('click', this._onCanvasClick);
   }
 
   /** Full reset – clears user objects, rebuilds level, resets player */
@@ -444,6 +531,7 @@ export class GameEngine {
   /** Fully halt simulation, input, and rendering. Last frame stays on screen. */
   stop() {
     this.audio.stopSfx();
+    this.vfx?.clear();
     this.running = false;
     this.userUpdateCallbacks = [];
     this.player?.setEnabled(false);

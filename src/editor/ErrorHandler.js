@@ -27,6 +27,8 @@ const TYPO_SUGGESTIONS = {
   'createcake': 'createCake',
   'playExplosin': 'playExplosion',
   'playExploision': 'playExplosion',
+  'playTornadoo': 'playTornado',
+  'playTornato': 'playTornado',
 };
 
 export function formatFriendlyError(error, userCode) {

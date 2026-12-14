@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { API_DOCS, MEMBER_DOCS, PLAYER_DOCS, findCompletion } from './apiCompletions.js';
+import { API_DOCS, MEMBER_DOCS, PLAYER_DOCS, CONSOLE_DOCS, findCompletion } from './apiCompletions.js';
 import { registerAutocomplete, bindOptionSuggestionScope } from './AutocompleteProvider.js';
 import {
   asTokenTemplate,
@@ -9,6 +9,7 @@ import {
   globalNameMatchRank,
   isInCommentOrString,
   replaceWord,
+  replaceAcceptedDronePosition,
 } from './completionEngine.js';
 
 function item(label, completion) {
@@ -248,12 +249,14 @@ test('every live API completion is token-scoped and keeps High richer than Basic
 });
 
 
-import { optionContext, currentPositionText, withCurrentPosition } from './completionEngine.js';
+import { optionContext, currentPositionText, withCurrentPosition, replaceAcceptedWaypointPosition } from './completionEngine.js';
 
 test('option suggestions use the called API and omit used fields and unsafe contexts', () => {
   const options = source => optionContext(source, API_DOCS, PLAYER_DOCS);
   assert.ok(options('createCube({\n ma').some(p => p.name === 'mass'));
-  assert.equal(options('playTyphoon({ ma'), null, 'hidden APIs have no custom option suggestions');
+  assert.equal(options('playTornadoo({ ma'), null, 'unknown APIs have no custom option suggestions');
+  assert.ok(options('playTornado({ po').some(p => p.name === 'power'));
+  assert.ok(options('playTornado({ ra').some(p => p.name === 'radius'));
   assert.ok(!options('createCube({ mass: 1, ma').some(p => p.name === 'mass'));
   assert.ok(options('createCube({ position: [0, 3, -5], co').some(p => p.name === 'color'));
   assert.ok(options('player.setSettings({ wa').some(p => p.name === 'walkSpeed'));
@@ -274,24 +277,93 @@ test('completion positions are rounded on demand with safe static fallback', () 
 
 
 test('placement templates omit position but position remains a valid option', () => {
-  for (const item of API_DOCS.filter(item => item.label.startsWith('create') && item.options)) {
+  for (const item of API_DOCS.filter(item => item.label.startsWith('create') && item.options && item.label !== 'createDrone')) {
     for (const level of ['guided', 'high']) {
       assert.doesNotMatch(buildCompletion(item, { level }).insertText, /position\s*:/, item.label);
     }
     assert.ok(optionContext(item.label + '({ pos', API_DOCS, PLAYER_DOCS).some(p => p.name === 'position'));
   }
+  const drone = API_DOCS.find(item => item.label === 'createDrone');
+  assert.match(buildCompletion(drone, { level: 'guided' }).insertText, /position\s*:/);
+  assert.ok(optionContext('createDrone({ pos', API_DOCS, PLAYER_DOCS).some(p => p.name === 'position'));
 });
 
-function completionProvider() {
+function completionProvider(options = {}) {
   let provider;
+  const providerOptions = {
+    ...options,
+    resolveTypeNames: options.resolveTypeNames ?? (model => new Set(
+      (optionContext(model.getValueInRange({}), API_DOCS, PLAYER_DOCS) ?? [])
+        .map(option => option.name),
+    )),
+  };
   registerAutocomplete({ languages: {
     CompletionItemKind: { Function: 1, Method: 2, Property: 3 },
     CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
     registerCompletionItemProvider(_language, registered) { provider = registered; },
     registerHoverProvider() {},
-  } });
+  } }, providerOptions);
   return provider;
 }
+
+test('waypoint addPoint autocomplete samples current Player coordinates when the item is accepted', async () => {
+  let position = { x: 1.234, y: 4.567, z: -8.424 };
+  const provider = completionProvider({
+    getPlayerPosition: () => position,
+    getWaypointPositionCommandId: () => 'waypoint-position-command',
+    resolveMemberNames: async () => new Set(['addPoint']),
+  });
+  const item = (await suggestionsAt(provider, 'const route = createWaypoint();\nroute.addP|'))
+    .suggestions.find(suggestion => suggestion.label === 'addPoint');
+  assert.ok(item);
+  assert.equal(item.insertText, 'addPoint(1.23, 4.57, -8.42)');
+  assert.equal(item.command.id, 'waypoint-position-command');
+
+  let line = `route.${item.insertText}`;
+  const editor = {
+    getModel: () => ({ getValueInRange: range => line.slice(0, range.endColumn - 1) }),
+    getPosition: () => ({ lineNumber: 1, column: line.length + 1 }),
+    executeEdits: (_source, edits) => {
+      const { startColumn, endColumn } = edits[0].range;
+      line = line.slice(0, startColumn - 1) + edits[0].text + line.slice(endColumn - 1);
+    },
+  };
+  position = { x: 12.345, y: 0.91, z: -8.426 };
+  assert.equal(replaceAcceptedWaypointPosition(editor, () => position), true);
+  assert.equal(line, 'route.addPoint(12.35, 0.91, -8.43)');
+  assert.equal(replaceAcceptedWaypointPosition({ ...editor, getPosition: () => null }, () => position), false);
+});
+
+test('createDrone autocomplete inserts options and refreshes camera-forward coordinates at acceptance', () => {
+  let spawn = { x: 3.14159, y: 2.71828, z: -8.4242 };
+  const provider = completionProvider({
+    getDroneSpawnPosition: () => spawn,
+    getDronePositionCommandId: () => 'drone-position-command',
+  });
+  const item = suggestionsAt(provider, 'const drone = createD|').suggestions.find(value => value.label === 'createDrone');
+  assert.ok(item);
+  assert.equal(item.command.id, 'drone-position-command');
+  assert.match(item.insertText, /chase: false/);
+  assert.match(item.insertText, /attack: false/);
+  assert.match(item.insertText, /capture: false/);
+  assert.match(item.insertText, /range: 10/);
+  assert.match(item.insertText, /position: \[0, 2, 5\]/);
+
+  let source = `const drone = ${item.insertText}`;
+  const offsetAt = (lineNumber, column) => source.split('\n').slice(0, lineNumber - 1).join('\n').length + (lineNumber > 1 ? 1 : 0) + column - 1;
+  const editor = {
+    getPosition: () => { const lines = source.split('\n'); return { lineNumber: lines.length, column: lines.at(-1).length + 1 }; },
+    getModel: () => ({ getValueInRange: range => source.slice(offsetAt(range.startLineNumber, range.startColumn), offsetAt(range.endLineNumber, range.endColumn)) }),
+    executeEdits: (_source, edits) => {
+      const edit = edits[0];
+      source = source.slice(0, offsetAt(edit.range.startLineNumber, edit.range.startColumn)) + edit.text
+        + source.slice(offsetAt(edit.range.endLineNumber, edit.range.endColumn));
+    },
+  };
+  spawn = { x: 10.126, y: 1.995, z: -5.501 };
+  assert.equal(replaceAcceptedDronePosition(editor, () => spawn), true);
+  assert.match(source, /position: \[10\.13, 2\.00, -5\.50\]/);
+});
 
 // The marker represents the cursor, including when the closing braces exist.
 function suggestionsAt(provider, source) {
@@ -387,7 +459,7 @@ test('commas do not trigger API suggestions but subsequent property typing does'
   }
 });
 
-test('Monaco option completions preserve value and ordinary JavaScript contexts', () => {
+test('Monaco option completions preserve value and ordinary JavaScript contexts', async () => {
   const provider = completionProvider();
   for (const source of ['const obj = { p| };', 'unknown({ p| });', 'createCone({ physics: p| });']) {
     const items = suggestionsAt(provider, source).suggestions;
@@ -396,19 +468,23 @@ test('Monaco option completions preserve value and ordinary JavaScript contexts'
   }
   assert.deepEqual(suggestionsAt(provider, 'createCone({ color: "gr|" });').suggestions, []);
   assert.deepEqual(suggestionsAt(provider, 'foo.|').suggestions, []);
-  assert.ok(suggestionsAt(provider, 'const foo = createCube({});\nfoo.|').suggestions.some(item => item.label === 'position'));
+  const knownShapeProvider = completionProvider({ resolveMemberNames: async () => new Set(MEMBER_DOCS.map(item => item.label)) });
+  assert.ok((await suggestionsAt(knownShapeProvider, 'const foo = createCube({});\nfoo.|')).suggestions.some(item => item.label === 'position'));
   const existingColon = suggestionsAt(provider, 'createCone({ po|: [0, 1, 2] });').suggestions;
   assert.equal(existingColon.find(item => item.label === 'position').insertText, 'position');
 });
 
-test('custom suggestions require a supported context and matching metadata', () => {
-  const provider = completionProvider();
+test('custom suggestions require a supported context and matching metadata', async () => {
+  const provider = completionProvider({
+    resolveMemberNames: async model => model.getValueInRange({}).includes('player.')
+      ? new Set(PLAYER_DOCS.map(item => item.label)) : new Set(),
+  });
   for (const source of ['.|', ',|', 'crea.|', 'createCone({ xyz| });',
     'const x = { crea| };', 'const s = "crea|";', '// crea|',
     '/* comment\ncrea|\n*/', 'const s = `text\ncrea|`;',
     'createCone({ color: crea| });', 'createCone({ position: [1, crea|, 3] });',
     'createCone({ nested: { crea| } });', 'const list = [crea|];']) {
-    assert.deepEqual(suggestionsAt(provider, source).suggestions, [], source);
+    assert.deepEqual((await suggestionsAt(provider, source)).suggestions, [], source);
   }
   assert.deepEqual(suggestionsAt(provider, 'createCone({ p| });').suggestions.map(item => item.label), ['position', 'physics']);
   assert.deepEqual(suggestionsAt(provider, 'createCone({ po| });').suggestions.map(item => item.label), ['position']);
@@ -417,19 +493,24 @@ test('custom suggestions require a supported context and matching metadata', () 
   const globals = suggestionsAt(provider, 'const cube = crea|').suggestions;
   assert.ok(globals.some(item => item.label === 'createCone'));
   assert.ok(globals.every(item => item.label.startsWith('crea')));
-  const members = suggestionsAt(provider, 'player.|').suggestions;
+  const members = (await suggestionsAt(provider, 'player.|')).suggestions;
   assert.ok(members.some(item => item.label === 'setWalkSpeed'));
   assert.ok(!members.some(item => item.label === 'createCone'));
-  assert.ok(suggestionsAt(provider, 'player.setW|').suggestions.every(item => item.label.startsWith('setW')));
+  assert.ok((await suggestionsAt(provider, 'player.setW|')).suggestions.every(item => item.label.startsWith('setW')));
 });
 
-test('global and member API completions remain available inside classes', () => {
-  const provider = completionProvider();
-  const playerItems = suggestionsAt(provider, `class MyObject {
+test('global and member API completions remain available inside classes', async () => {
+  const provider = completionProvider({
+    resolveMemberNames: async model => {
+      const before = model.getValueInRange({});
+      return new Set((before.includes('console.') ? CONSOLE_DOCS : PLAYER_DOCS).map(item => item.label));
+    },
+  });
+  const playerItems = (await suggestionsAt(provider, `class MyObject {
   constructor() {
     player.|
   }
-}`).suggestions;
+}`)).suggestions;
   assert.ok(playerItems.some(item => item.label === 'setWalkSpeed'));
 
   const globalItems = suggestionsAt(provider, `class MyObject {
@@ -439,11 +520,11 @@ test('global and member API completions remain available inside classes', () => 
 }`).suggestions;
   assert.ok(globalItems.some(item => item.label === 'createCube'));
 
-  const consoleItems = suggestionsAt(provider, `class MyObject {
+  const consoleItems = (await suggestionsAt(provider, `class MyObject {
   report() {
     console.|
   }
-}`).suggestions;
+}`)).suggestions;
   assert.ok(consoleItems.some(item => item.label === 'log'));
 });
 

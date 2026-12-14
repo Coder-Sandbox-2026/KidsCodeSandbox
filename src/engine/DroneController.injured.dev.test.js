@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { PhysicsManager } from './PhysicsManager.js';
 import { Player } from '../api/Player.js';
 import { DroneController, DRONE_VERTICAL_STATES } from './DroneController.js';
+import { applyExplosionBlast } from './explosionBlast.js';
 
 if (!globalThis.document) {
   globalThis.document = { pointerLockElement: null, addEventListener() {}, removeEventListener() {} };
@@ -82,6 +83,27 @@ test('injured DroneA reuses one body, launches dynamically, tumbles, and can res
   assert.ok(maxY > 2, `launch did not produce upward motion: ${maxY}`);
   assert.equal(rotated, true);
   assert.equal(s.drone.verticalState, DRONE_VERTICAL_STATES.GROUNDED);
+});
+
+test('healthy patrolling DroneA receives and keeps an explosion launch impulse', async t => {
+  const s = await scenario();
+  t.after(() => cleanup(s));
+  const startY = s.drone.collisionInfo.body.translation().y;
+  applyExplosionBlast({
+    level: { drones: [{ controller: s.drone }] },
+    physics: s.physics,
+    player: s.player,
+  }, new THREE.Vector3(2, startY, 0), 5, 100);
+
+  assert.equal(s.drone.verticalState, DRONE_VERTICAL_STATES.INJURED);
+  assert.equal(s.drone.collisionInfo.body.isDynamic(), true);
+  let maxY = startY;
+  for (let i = 0; i < 180; i++) {
+    s.physics.step(1 / 60);
+    s.drone.update(1 / 60);
+    maxY = Math.max(maxY, s.drone.collisionInfo.body.translation().y);
+  }
+  assert.ok(maxY > startY + 0.5, `healthy drone did not launch: ${maxY}`);
 });
 
 test('injury recovery anchors navigation to the restored world position without a jump', async t => {

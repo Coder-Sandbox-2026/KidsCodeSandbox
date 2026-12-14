@@ -9,6 +9,7 @@ import { GameObject } from './GameObject.js';
 import { HUD } from './HUD.js';
 import { Actor } from '../engine/Actor.js';
 import { studentCreationOptions, studentObject } from './studentTransforms.js';
+import { WaypointManager } from './WaypointSystem.js';
 
 const MAX_FORMAT_DEPTH = 8;
 
@@ -122,6 +123,8 @@ export class GameAPI {
     this._expirationTimer = null;
     this.shapes = createShapeFactories(engine);
     this.models = engine.modelFactories ?? createModelFactories(engine);
+    this.waypointManager = engine.waypointManager ?? new WaypointManager(engine);
+    engine.waypointManager = this.waypointManager;
     this._keysDown = new Set();
     this._keyHandlers = [];
 
@@ -296,11 +299,19 @@ export class GameAPI {
       createPlane: wrapCreate(this.shapes.createPlane),
       createGoldCoin: wrapCreate(this.models.createGoldCoin),
       createCake: wrapCreate(this.models.createCake),
+      createWaypoint: wrapCreate(() => self.waypointManager.createSystem(), 'createWaypoint'),
+      createDrone: (options = {}) => {
+        const drone = engine.studentDrones?.create(studentCreationOptions(options));
+        if (drone) report('createDrone');
+        return studentObject(drone);
+      },
       ...(DEBUG_GOLD_STAR_ENABLED ? {
         createGoldStar: wrapCreate(this.models.createGoldStar),
       } : {}),
 
-      playExplosion: (opts) => { engine.vfx?.playEmberExplosion(opts, run); },
+      playExplosion: (opts) => engine.vfx?.playEmberExplosion(opts, run) ?? null,
+      playThunderBolt: (opts) => engine.vfx?.playThunderBolt(opts, run) ?? null,
+      playTornado: (opts) => engine.vfx?.playTornado(opts, run) ?? null,
 
       print: (text, opts) => {
         this.hud.print(text, opts);
@@ -394,6 +405,7 @@ export class GameAPI {
 
   reset() {
     if (this.engine.player) this.engine.player._onJumpForceChanged = null;
+    this.waypointManager?.clear();
     this._objects = [];
     this._expirations ??= new Map();
     this._expirations.clear();

@@ -43,6 +43,24 @@ test('retained views, nested values and extracted methods check ownership', () =
   assert.equal(raw.vector.x, 2);
 });
 
+test('immutable public handles use guarded facade views without changing their descriptors', () => {
+  const runs = new RunLifecycle();
+  const run = runs.begin();
+  let calls = 0;
+  const handle = Object.freeze({ stop() { calls++; } });
+  const descriptor = Object.getOwnPropertyDescriptor(handle, 'stop');
+  assert.equal(descriptor.configurable, false);
+  assert.equal(descriptor.writable, false);
+  const view = run.view(handle);
+  const stop = view.stop;
+  stop();
+  assert.equal(calls, 1);
+  assert.throws(() => Object.freeze(view), TypeError);
+  runs.begin();
+  assert.throws(() => stop(), RunCancelledError);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(handle, 'stop'), descriptor);
+});
+
 test('old results and errors are silent; current results and errors are reported', async () => {
   const runs = new RunLifecycle();
   const reports = [];

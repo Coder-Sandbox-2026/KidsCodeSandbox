@@ -24,10 +24,11 @@ test('DroneA preserves the model-authored emissive strength', () => {
   const { root, glow } = makeDroneRoot();
   const drone = new DroneA(root);
 
-  assert.equal(drone.glowMaterial, glow);
+  assert.notEqual(drone.glowMaterial, glow);
   drone.update(0, 1);
   drone.update(0, 2);
-  assert.equal(glow.emissiveIntensity, DRONE_EMISSIVE_INTENSITY * DRONE_EMISSIVE_PULSE_MAX);
+  assert.equal(drone.glowMaterial.emissiveIntensity, DRONE_EMISSIVE_INTENSITY * DRONE_EMISSIVE_PULSE_MAX);
+  assert.equal(glow.emissiveIntensity, 5);
 });
 
 test('DroneA applies the configured intensity to every emissive material', () => {
@@ -39,8 +40,10 @@ test('DroneA applies the configured intensity to every emissive material', () =>
 
   new DroneA(root);
 
-  assert.equal(first.emissiveIntensity, DRONE_EMISSIVE_INTENSITY);
-  assert.equal(second.emissiveIntensity, DRONE_EMISSIVE_INTENSITY);
+  assert.equal(root.children[0].material.emissiveIntensity, DRONE_EMISSIVE_INTENSITY);
+  assert.equal(root.children[1].material.emissiveIntensity, DRONE_EMISSIVE_INTENSITY);
+  assert.equal(first.emissiveIntensity, 1);
+  assert.equal(second.emissiveIntensity, 20);
 });
 
 test('DroneA boosts the camera emissive material by the configured multiplier', () => {
@@ -63,6 +66,33 @@ test('DroneA boosts the camera emissive material by the configured multiplier', 
   );
 });
 
+test('DroneA colors only the camera eye blue while unaware and restores its authored red when alert', () => {
+  const root = new THREE.Group();
+  const sharedMaterial = new THREE.MeshStandardMaterial({ emissive: 0xffffff });
+  const sidePanel = new THREE.Mesh(new THREE.BufferGeometry(), sharedMaterial);
+  const camera = new THREE.Mesh(new THREE.BufferGeometry(), sharedMaterial);
+  const cameraNode = new THREE.Group();
+  cameraNode.name = 'drone-camera';
+  cameraNode.add(camera);
+  root.add(sidePanel, cameraNode);
+
+  const drone = new DroneA(root);
+  const blueUniform = camera.material.userData.droneEyeBlueEnabled;
+  assert.ok(blueUniform);
+  assert.equal(blueUniform.value, 1);
+  assert.equal(sidePanel.material.userData.droneEyeBlueEnabled, undefined);
+
+  const shader = { uniforms: {}, fragmentShader: '#include <common>\n#include <map_fragment>\n#include <emissivemap_fragment>' };
+  camera.material.onBeforeCompile(shader);
+  assert.match(shader.fragmentShader, /droneEyeDiffuseMask/);
+  assert.match(shader.fragmentShader, /droneEyeEmissiveMask/);
+
+  drone.setEyeAlert(true);
+  assert.equal(blueUniform.value, 0);
+  drone.setEyeAlert(false);
+  assert.equal(blueUniform.value, 1);
+});
+
 test('DroneA does not replace duplicate model materials', () => {
   const root = new THREE.Group();
   const bodyGlow = new THREE.MeshStandardMaterial({ name: 'Glow', emissive: 0xffffff });
@@ -75,6 +105,7 @@ test('DroneA does not replace duplicate model materials', () => {
 
   const drone = new DroneA(root);
 
-  assert.notEqual(body.material, camera.material);
+  assert.notEqual(body.material, bodyGlow);
+  assert.notEqual(camera.material, cameraGlow);
   assert.equal(drone.glowMaterial.uuid, body.material.uuid);
 });

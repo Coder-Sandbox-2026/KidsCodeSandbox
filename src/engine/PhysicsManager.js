@@ -12,6 +12,7 @@
  */
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
+import { CharacterCollisionSystem } from './CharacterCollisionSystem.js';
 
 export class PhysicsManager {
   constructor() {
@@ -31,6 +32,7 @@ export class PhysicsManager {
     /** @type {Array<[number, number]>} collider-handle pairs that started contact this step */
     this._pendingCollisionStarts = [];
     this._eventQueue = null;
+    this.characterCollisionSystem = null;
   }
 
   /** @deprecated use kinematics – kept so older loops still work */
@@ -44,6 +46,7 @@ export class PhysicsManager {
     this.RAPIER = RAPIER;
     this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
     this._eventQueue = new RAPIER.EventQueue(true);
+    this.characterCollisionSystem = new CharacterCollisionSystem(this);
     this.ready = true;
   }
 
@@ -416,6 +419,7 @@ export class PhysicsManager {
 
   /** Full reset – rebuilds the world */
   reset() {
+    this.characterCollisionSystem?.clear?.();
     if (this.world) {
       this.world.free();
     }

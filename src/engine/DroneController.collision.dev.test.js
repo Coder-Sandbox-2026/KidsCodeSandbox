@@ -102,6 +102,7 @@ function runFrames(scenario, seconds = 5) {
   let positiveMovementFrames = 0;
   let previousX = scenario.root.getWorldPosition(new THREE.Vector3()).x;
   for (let i = 0; i < frames; i++) {
+    scenario.physics.characterCollisionSystem.beginFrame();
     scenario.drone.update(1 / 60);
     scenario.physics.step(1 / 60);
     const x = scenario.root.getWorldPosition(new THREE.Vector3()).x;
@@ -131,12 +132,14 @@ function runContinuousPlayerInput(
     },
   };
   let positiveMovementFrames = 0;
-  let inwardContactFrames = 0;
   let previousX = scenario.root.getWorldPosition(new THREE.Vector3()).x;
+  let previousPlayer = scenario.player.position.clone();
+  let maximumPlayerStep = 0;
   const frameCount = Math.round(seconds * fps);
   for (let i = 0; i < frameCount; i++) {
     frame = i;
     jumpConsumed = false;
+    scenario.physics.characterCollisionSystem.beginFrame();
     const newPlayerPosition = scenario.player.movementController.update(dt, input, 0);
     scenario.player.cameraController.applyToActor(newPlayerPosition);
     scenario.player._position.set(
@@ -146,17 +149,14 @@ function runContinuousPlayerInput(
     );
     scenario.physics.step(dt);
     scenario.drone.update(dt);
-    const movementController = scenario.player.movementController;
-    if (movementController.droneContactActive
-      && movementController.lastInputMovement.dot(movementController.droneContactNormal) < -1e-4
-      && movementController.lastFilteredInputMovement.dot(movementController.droneContactNormal) >= -1e-4) {
-      inwardContactFrames += 1;
-    }
+    maximumPlayerStep = Math.max(maximumPlayerStep,
+      Math.hypot(scenario.player.position.x - previousPlayer.x, scenario.player.position.z - previousPlayer.z));
+    previousPlayer.copy(scenario.player.position);
     const x = scenario.root.getWorldPosition(new THREE.Vector3()).x;
     if (x > previousX + 1e-7) positiveMovementFrames += 1;
     previousX = x;
   }
-  return { positiveMovementFrames, inwardContactFrames, frameCount };
+  return { positiveMovementFrames, maximumPlayerStep, frameCount };
 }
 
 function cleanup({ physics, player, drone }) {
@@ -165,7 +165,7 @@ function cleanup({ physics, player, drone }) {
   physics.world.free();
 }
 
-test('DroneA and player maintain coordinated, non-penetrating open-floor motion', async () => {
+test('DroneA yields around a stationary Player without pushing or overlapping', async () => {
   const scenario = await makeScenario();
   const startPlayer = scenario.player.position.clone();
   const { positiveMovementFrames } = runFrames(scenario);
@@ -176,13 +176,9 @@ test('DroneA and player maintain coordinated, non-penetrating open-floor motion'
     + scenario.drone._droneControllerOffset
     + scenario.player.movementController.characterControllerOffset;
 
-  assert.ok(scenario.root.position.x > 7.5, `drone advanced only ${scenario.root.position.x}`);
-  assert.ok(
-    scenario.player.position.distanceTo(startPlayer) > 0.5,
-    `player was not displaced by sustained contact: ${scenario.player.position.toArray()}`,
-  );
-  assert.ok(scenario.player.position.x < 5, 'player was carried along DroneA\'s patrol path');
-  assert.ok(positiveMovementFrames > 250, 'drone repeatedly stopped while pushing');
+  assert.ok(scenario.root.position.x > 7, `drone did not pass the Player: ${scenario.root.position.x}`);
+  assert.ok(scenario.player.position.distanceTo(startPlayer) < 1e-5, 'autonomous movement corrected the Player');
+  assert.ok(positiveMovementFrames > 180, 'drone did not resume forward progress after yielding');
   assert.ok(separation >= required - 1e-3, `sphere/capsule separation ${separation} < ${required}`);
   assert.equal(scenario.physics.world.intersectionPair(
     scenario.drone.collisionInfo.collider,
@@ -191,13 +187,13 @@ test('DroneA and player maintain coordinated, non-penetrating open-floor motion'
   cleanup(scenario);
 });
 
-test('DroneA stops safely at a wall behind the player without moving the player through it', async () => {
+test('DroneA yields to the Player and remains constrained by a wall', async () => {
   const scenario = await makeScenario({ wall: true });
   const { positiveMovementFrames } = runFrames(scenario);
   const playerX = scenario.player.position.x;
   const separation = sphereCapsuleSpineDistance(scenario.drone, scenario.player);
 
-  assert.ok(scenario.root.position.x < 2.2, `drone advanced through the blocked route to ${scenario.root.position.x}`);
+  assert.ok(scenario.root.position.x < 2.8, `drone advanced through the blocked route to ${scenario.root.position.x}`);
   assert.ok(playerX < 2.9, `player moved through the wall to ${playerX}`);
   assert.ok(positiveMovementFrames > 50, 'drone never made committed forward progress before the wall');
   assert.equal(scenario.physics.world.intersectionPair(
@@ -208,7 +204,7 @@ test('DroneA stops safely at a wall behind the player without moving the player 
   cleanup(scenario);
 });
 
-test('Vertical separation does not trigger a false player push', async () => {
+test('Vertical separation does not trigger unnecessary avoidance', async () => {
   const scenario = await makeScenario({ droneY: 3, playerY: 3 });
   const startPlayer = scenario.player.position.clone();
   runFrames(scenario, 2);
@@ -216,43 +212,40 @@ test('Vertical separation does not trigger a false player push', async () => {
   cleanup(scenario);
 });
 
-test('Continuous inward player input does not deadlock or jitter DroneA', async () => {
+test('Player contact remains smooth across frame rates while DroneA yields', async () => {
   for (const fps of [30, 60, 120]) {
     const scenario = await makeScenario();
     const startPlayer = scenario.player.position.clone();
-    const { positiveMovementFrames, inwardContactFrames, frameCount } = runContinuousPlayerInput(scenario, 5, fps);
+    const { positiveMovementFrames, maximumPlayerStep, frameCount } = runContinuousPlayerInput(scenario, 5, fps);
     const separation = sphereCapsuleSpineDistance(scenario.drone, scenario.player);
     const required = scenario.drone.collisionInfo.collider.shape.radius
       + scenario.player.collider.shape.radius
       + scenario.drone._droneControllerOffset
       + scenario.player.movementController.characterControllerOffset;
 
-    assert.ok(scenario.root.position.x > 7.5, `${fps} FPS drone advanced only ${scenario.root.position.x}`);
+    assert.ok(scenario.root.position.x > 7, `${fps} FPS drone did not yield and pass`);
+    assert.ok(scenario.player.position.distanceTo(startPlayer) > 0.5, `${fps} FPS Player input was blocked unnecessarily`);
     assert.ok(
-      scenario.player.position.distanceTo(startPlayer) > 0.5,
-      `${fps} FPS player was not displaced from contact`,
+      positiveMovementFrames > frameCount * 0.65,
+      `${fps} FPS drone did not resume movement after contact`,
     );
-    assert.ok(
-      positiveMovementFrames > frameCount * 0.85,
-      `${fps} FPS drone repeatedly stopped under inward input`,
-    );
+    assert.ok(maximumPlayerStep <= 0.4, `${fps} FPS Player had an abrupt ${maximumPlayerStep} unit contact correction`);
     assert.ok(separation >= required - 1e-3, `${fps} FPS sphere/capsule separation ${separation} < ${required}`);
-    assert.ok(inwardContactFrames > 10, `${fps} FPS inward input was not filtered during contact`);
     cleanup(scenario);
   }
 });
 
-test('Player running, moving diagonally, escaping, and jumping cannot cancel DroneA', async () => {
+test('Player run, diagonal movement, escape, and jump keep their movement intent', async () => {
   const running = await makeScenario();
   running.player.setWalkSpeed(6);
   const runningResult = runContinuousPlayerInput(running, 5, 60);
-  assert.ok(running.root.position.x > 7.5, `running player stopped DroneA at ${running.root.position.x}`);
-  assert.ok(runningResult.positiveMovementFrames > 250, 'running input caused repeated DroneA stops');
+  assert.ok(running.root.position.x > 7, `running Player prevented DroneA yielding: ${running.root.position.x}`);
+  assert.ok(runningResult.positiveMovementFrames > 180, 'running input left DroneA permanently blocked');
   cleanup(running);
 
   const diagonal = await makeScenario();
   runContinuousPlayerInput(diagonal, 5, 60, { x: -1, y: 1 });
-  assert.ok(diagonal.root.position.x > 7, 'diagonal input stopped DroneA');
+  assert.ok(diagonal.root.position.x > 7, 'diagonal input left DroneA permanently blocked');
   assert.ok(diagonal.player.position.z < -0.5, 'diagonal tangential movement was removed');
   cleanup(diagonal);
 
@@ -263,15 +256,14 @@ test('Player running, moving diagonally, escaping, and jumping cannot cancel Dro
     60,
     frame => frame < 90 ? { x: -1, y: 0 } : { x: 0, y: 1 },
   );
-  assert.ok(escape.root.position.x > 7, 'sideways escape caused DroneA to stop');
+  assert.ok(escape.root.position.x > 7, 'sideways escape caused DroneA to remain blocked');
   assert.ok(escape.player.position.z < -0.5, 'sideways escape was not preserved');
-  assert.equal(escape.player.movementController.droneContactActive, false);
   cleanup(escape);
 
   const jumping = await makeScenario();
   const jumpResult = runContinuousPlayerInput(jumping, 5, 60, { x: -1, y: 0 }, { jumpFrame: 90 });
-  assert.ok(jumping.root.position.x > 7, 'jumping input stopped DroneA');
-  assert.ok(jumpResult.positiveMovementFrames > 250, 'jumping input caused repeated DroneA stops');
+  assert.ok(jumping.root.position.x > 7, 'jumping input left DroneA permanently blocked');
+  assert.ok(jumpResult.positiveMovementFrames > 180, 'jumping input left DroneA permanently blocked');
   cleanup(jumping);
 });
 

@@ -8,19 +8,26 @@ import { typescript as monacoTypescript } from 'monaco-editor';
 import { registerAutocomplete, bindOptionSuggestionScope } from './AutocompleteProvider.js';
 import { GAME_API_DTS } from './gameApiTypes.js';
 import { bindHoverDisclosureLayout } from './hoverLayout.js';
+import { replaceAcceptedWaypointPosition, replaceAcceptedDronePosition } from './completionEngine.js';
 
 
 
 const typescript = monacoTypescript || monaco.languages?.typescript;
 const KID_CODE_URI = monaco.Uri.parse('file:///kids-code.js');
 const API_LIB_PATH = 'file:///kids-code-api.d.ts';
+const COMPLETION_INFERENCE_URI = monaco.Uri.parse('file:///kids-code-completion-inference.js');
+
+function getCompletionInferenceModel() {
+  return monaco.editor.getModel(COMPLETION_INFERENCE_URI)
+    ?? monaco.editor.createModel('', 'javascript', COMPLETION_INFERENCE_URI);
+}
 
 if (typescript?.javascriptDefaults) {
   const js = typescript.javascriptDefaults;
   const ts = typescript.typescriptDefaults;
-  // Kid API completions come from AutocompleteProvider. The TS worker also
-  // suggests the same names from GAME_API_DTS (console.log, createCube, …).
-  // Those duplicates often have no usable insert, so accepting them does nothing.
+  // Custom API entries keep their Code Coach insertion templates. The same
+  // worker supplies receiver-specific member names to AutocompleteProvider.
+  // Its built-in completion UI stays off so each member has one insert template.
   const modeConfiguration = {
     ...js.modeConfiguration,
     completionItems: false,
@@ -63,7 +70,13 @@ const DEFAULT_CODE = `// 🎮 Welcome to Kids Code 3D!
 
 export class EditorManager {
   constructor(container, completionContext = {}) {
-    registerAutocomplete(monaco, completionContext);
+    let waypointPositionCommandId = null;
+    let dronePositionCommandId = null;
+    registerAutocomplete(monaco, { ...completionContext,
+      getJavaScriptWorker: () => typescript?.getJavaScriptWorker?.(),
+      getInferenceModel: getCompletionInferenceModel,
+      getWaypointPositionCommandId: () => waypointPositionCommandId,
+      getDronePositionCommandId: () => dronePositionCommandId });
     monaco.editor.defineTheme('kidsDark', {
       base: 'vs-dark',
       inherit: true,
@@ -130,6 +143,14 @@ export class EditorManager {
         localityBonus: true,
       },
     });
+    this._waypointPositionCommandId = this.editor.addCommand(0, () => {
+      replaceAcceptedWaypointPosition(this.editor, completionContext.getPlayerPosition);
+    });
+    waypointPositionCommandId = this._waypointPositionCommandId;
+    this._dronePositionCommandId = this.editor.addCommand(0, () => {
+      replaceAcceptedDronePosition(this.editor, completionContext.getDroneSpawnPosition);
+    });
+    dronePositionCommandId = this._dronePositionCommandId;
     bindOptionSuggestionScope(this.editor);
     bindHoverDisclosureLayout(this.editor);
   }

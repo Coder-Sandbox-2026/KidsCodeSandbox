@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
+import * as nodeModule from 'node:module';
 import * as THREE from 'three';
 import { studentCreationOptions } from './studentTransforms.js';
 import { Player } from './Player.js';
@@ -8,13 +8,19 @@ import { PhysicsManager } from '../engine/PhysicsManager.js';
 import { RunLifecycle } from '../engine/RunLifecycle.js';
 import { API_DOCS } from '../editor/apiCompletions.js';
 import { GAME_API_DTS } from '../editor/gameApiTypes.js';
-const hook = registerHooks({ resolve(specifier, context, next) {
-  if (specifier.endsWith('?url')) return {
-    url: `data:text/javascript,${encodeURIComponent(`export default ${JSON.stringify(new URL(specifier, context.parentURL).href)}`)}`,
-    shortCircuit: true,
-  };
-  return next(specifier, context);
-} });
+let hook;
+if (nodeModule.registerHooks) {
+  hook = nodeModule.registerHooks({ resolve(specifier, context, next) {
+    if (specifier.endsWith('?url')) return {
+      url: `data:text/javascript,${encodeURIComponent(`export default ${JSON.stringify(new URL(specifier, context.parentURL).href)}`)}`,
+      shortCircuit: true,
+    };
+    return next(specifier, context);
+  } });
+} else {
+  await nodeModule.register(new URL('../engine/viteUrlLoader.js', import.meta.url), import.meta.url);
+  hook = { deregister() {} };
+}
 const { GameAPI } = await import('./GameAPI.js');
 const { createShapeFactories } = await import('./ShapeFactory.js');
 const { createModelFactories } = await import('./ModelFactory.js');
@@ -154,14 +160,13 @@ test('student transform units and coin lifecycle use real API and physics', asyn
   movement.grounded = false; movement._tryJump(engine.player.getSettings()); assert.equal(sounds.length, 2);
   movement.grounded = true; movement._tryJump(engine.player.getSettings()); assert.equal(sounds.at(-1), 'jump');
   movement._tryJump(engine.player.getSettings()); assert.equal(sounds.length, 3);
-  assert.equal('playTyphoon' in scope, false);
+  assert.equal(typeof scope.playTornado, 'function');
   assert.equal(typeof scope.playExplosion, 'function');
-  assert.equal(typeof VFXManager.prototype.createTyphoon, 'function');
-  let typhoonError;
-  await run.execute('playTyphoon();', scope, { error: cause => { typhoonError = cause; } });
-  assert.ok(typhoonError instanceof ReferenceError);
-  assert.equal(API_DOCS.some(item => item.label === 'playTyphoon'), false);
-  assert.equal(GAME_API_DTS.includes('Typhoon'), false);
+  assert.equal(typeof VFXManager.prototype.playTornado, 'function');
+  assert.equal(API_DOCS.some(item => item.label === 'playTornado'), true);
+  assert.match(GAME_API_DTS, /declare function playTornado/);
+  assert.match(GAME_API_DTS, /interface TornadoOptions/);
+  assert.doesNotMatch(GAME_API_DTS, /TornadoOptions[\s\S]*?duration\??:/);
   assert.equal('playEmberExplosion' in scope, false);
   let error;
   await run.execute('playEmberExplosion();', scope, { error: cause => { error = cause; } });

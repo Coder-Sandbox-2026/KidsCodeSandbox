@@ -8,13 +8,14 @@
     "dev": "vite",
     "build": "vite build && node scripts/inline-build.js",
     "preview": "vite preview",
-    "test": "node --test --test-concurrency=1 src/challenges/SuccessSequence.test.js src/challenges/challenges.test.js src/api/GoldStar.test.js src/editor/goldStarMetadata.test.js src/engine/playerSettings.test.js src/engine/collisionMeshes.test.js src/engine/importedShadows.test.js src/engine/InteractionSystem.test.js src/engine/ChallengeLevel13.test.js src/editor/codeCoach.test.js src/editor/completionEngine.test.js src/editor/hoverDocs.test.js src/settings/appSettings.test.js src/engine/RunLifecycle.test.js src/engine/runIsolation.test.js src/engine/DroneA.test.js src/engine/DroneController.collision.dev.test.js src/engine/DroneController.injured.dev.test.js src/engine/DroneController.multi.dev.test.js src/engine/DroneController.vertical.dev.test.js src/engine/PlayerCaughtSequence.test.js src/engine/PlayerDetection.test.js"
+    "test": "node --test --test-concurrency=1 src/challenges/SuccessSequence.test.js src/challenges/challenges.test.js src/api/GoldStar.test.js src/editor/goldStarMetadata.test.js src/engine/playerSettings.test.js src/engine/collisionMeshes.test.js src/engine/importedShadows.test.js src/engine/InteractionSystem.test.js src/engine/ChallengeLevel13.test.js src/editor/codeCoach.test.js src/editor/completionEngine.test.js src/editor/autocompleteTypes.test.js src/editor/hoverDocs.test.js src/settings/appSettings.test.js src/engine/RunLifecycle.test.js src/engine/runIsolation.test.js src/engine/DroneA.test.js src/engine/DroneController.collision.dev.test.js src/engine/DroneController.injured.dev.test.js src/engine/DroneController.multi.dev.test.js src/engine/DroneController.vertical.dev.test.js src/engine/StudentDroneManager.test.js src/engine/PlayerCaughtSequence.test.js src/engine/PlayerDetection.test.js src/engine/explosionBlast.test.js src/engine/VFXManager.test.js src/engine/CharacterCollisionSystem.test.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.20.0",
+    "acorn": "^8.18.0",
     "monaco-editor": "^0.56.0",
     "three": "^0.185.1"
   },

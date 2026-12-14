@@ -12,6 +12,8 @@ import {
   droneAUrl, droneABinUrl, droneTextureUrl, droneImage1Url, droneImage2Url,
   droneImage1PngUrl, droneImage2PngUrl, droneTexturePngUrl,
 } from '../assets/assetSource.js';
+import { DRONE_A_MODEL } from './droneConstants.js';
+export { DRONE_A_MODEL } from './droneConstants.js';
 import {
   stripAndBakeCollisionMeshes,
   visualBoundsInRootSpace,
@@ -24,7 +26,6 @@ export const RED_KEY_MODEL = 'redKey';
 export const GREEN_KEY_MODEL = 'greenKey';
 export const YELLOW_KEY_MODEL = 'yellowKey';
 export const BLUE_KEY_MODEL = 'blueKey';
-export const DRONE_A_MODEL = 'droneA';
 
 const KTX2_ATTEMPTS = [
   { label: 'relative basis/', path: basisTranscoderPath() },

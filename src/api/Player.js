@@ -28,7 +28,7 @@ function validateVector(value, label) {
 }
 
 export class Player extends Actor {
-  constructor(camera, physics) {
+  constructor(camera, physics, characterCollisionSystem = physics?.characterCollisionSystem ?? null) {
     super({ kind: ACTOR_KIND.PLAYER });
     this.engine = null;
     this.physics = physics;
@@ -56,6 +56,20 @@ export class Player extends Actor {
       collider: this.collider,
       getSettings: () => this._settings,
     });
+    this.movementController.controller.setApplyImpulsesToDynamicBodies?.(false);
+    this.characterCollisionSystem = characterCollisionSystem;
+    this.characterRegistration = characterCollisionSystem?.register?.({
+      id: 'player',
+      identifier: 'Player',
+      body: this.body,
+      collider: this.collider,
+      controller: this.movementController.controller,
+      priority: 100,
+      autonomous: false,
+      canYield: false,
+    }) ?? null;
+    this.movementController.characterCollisionSystem = characterCollisionSystem;
+    this.movementController.characterRegistration = this.characterRegistration;
     this.cameraController = new FirstPersonCameraController(camera, {
       eyeHeight: EYE_HEIGHT,
     });
@@ -85,6 +99,7 @@ export class Player extends Actor {
   setPlayerPosition(value) {
     validateVector(value, 'Player position');
     const [x, y, z] = value;
+    this.engine?.vfx?._tornadoPhysics?.releasePlayer?.();
     const position = { x, y, z };
     // Synchronize both the current body and its pending kinematic target.
     this.body.setTranslation(position, true);
@@ -196,26 +211,6 @@ export class Player extends Actor {
     this._position.set(newPos.x, newPos.y, newPos.z);
   }
 
-  /** Engine-only movement path for controlled kinematic pushes such as DroneA. */
-  applyExternalMovement(delta, options = {}) {
-    const corrected = this.movementController.applyExternalMovement(delta, options);
-    this._syncExternalMovementTransform();
-    return corrected;
-  }
-
-  /** Engine-only commit for a movement that was already queried safely. */
-  commitExternalMovement(delta) {
-    const corrected = this.movementController.commitExternalMovement(delta);
-    this._syncExternalMovementTransform();
-    return corrected;
-  }
-
-  _syncExternalMovementTransform() {
-    const position = this.body.translation();
-    this._position.set(position.x, position.y, position.z);
-    this.cameraController.applyToActor(position);
-  }
-
   consumeCharacterCollisionStarts() {
     return this.movementController.consumeNewContactHandles();
   }
@@ -263,6 +258,7 @@ export class Player extends Actor {
   }
 
   resetPosition() {
+    this.engine?.vfx?._tornadoPhysics?.releasePlayer?.();
     this.movementController.reset(SPAWN);
     this.cameraController.reset();
     this.input.clear();
@@ -272,8 +268,11 @@ export class Player extends Actor {
   }
 
   dispose() {
+    this.engine?.vfx?._tornadoPhysics?.releasePlayer?.();
     this.movementController.clearSwimming(true);
     this.input.dispose();
+    this.characterCollisionSystem?.unregister?.(this.characterRegistration);
+    this.characterRegistration = null;
     if (this.collider) {
       this.physics.unregisterActorCollider(this.collider);
     }

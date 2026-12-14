@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { stripAndBakeCollisionMeshes } from './collisionMeshes.js';
 import { configureImportedShadows } from './importedShadows.js';
 import { DRONE_A_MODEL } from './ModelLoader.js';
-import { DroneA } from './DroneA.js';
 import { DroneController } from './DroneController.js';
 import { NavigationManager } from './NavigationManager.js';
 import { StageDoorSystem } from './StageDoorSystem.js';
@@ -141,17 +140,24 @@ export function spawnDroneAPlaceholders(root, engine, { patrol = false, patrolOp
       });
       drones.push({
         root: droneRoot,
-        controller: patrol
-          ? new DroneController(droneRoot, {
-            waypointRoot: root,
-            droneId,
-            detectionIndex: drones.length,
-            navigationManager,
-            engine,
-            physics: engine?.physics,
-            ...patrolOptions,
-          })
-          : new DroneA(droneRoot),
+        controller: new DroneController(droneRoot, {
+          waypointRoot: root,
+          droneId,
+          detectionIndex: drones.length,
+          navigationManager: patrol ? navigationManager : null,
+          engine,
+          physics: engine?.physics,
+          ...(patrol ? patrolOptions : {}),
+          ...(patrol ? {} : {
+            config: {
+              movementEnabled: false,
+              navigationEnabled: false,
+              groundDetectionEnabled: false,
+              playerDetectionEnabled: false,
+              droneAudioEnabled: false,
+            },
+          }),
+        }),
       });
     } catch (error) {
       console.warn(`[GLBStageProcessor][${droneId}] Could not spawn DroneA:`, error);

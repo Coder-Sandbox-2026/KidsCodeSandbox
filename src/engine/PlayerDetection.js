@@ -30,6 +30,7 @@ export class PlayerDetection {
 
     this.state = DRONE_DETECTION_STATES.UNAWARE;
     this.visibleRatio = 0;
+    this.lastKnownPlayerPosition = null;
     this.initialDelay = Math.max(0, finiteNumber(initialDelay, 0));
     this.elapsedSinceCheck = -this.initialDelay;
     this.acquireElapsed = 0;
@@ -69,6 +70,7 @@ export class PlayerDetection {
   reset() {
     this.state = DRONE_DETECTION_STATES.UNAWARE;
     this.visibleRatio = 0;
+    this.lastKnownPlayerPosition = null;
     this.elapsedSinceCheck = -this.initialDelay;
     this.acquireElapsed = 0;
     this.lostElapsed = 0;
@@ -163,15 +165,15 @@ export class PlayerDetection {
     return true;
   }
 
-  _withinView(point) {
+  _withinView(point, { range, horizontalFOV, verticalFOV } = {}) {
     this._toSample.copy(point).sub(this._eye);
     const distance = this._toSample.length();
-    const range = Math.max(0, finiteNumber(this.config.detectionRange, 10));
-    if (distance > range || distance < 1e-8) return false;
+    const maxRange = Math.max(0, finiteNumber(range, finiteNumber(this.config.detectionRange, 10)));
+    if (distance > maxRange || distance < 1e-8) return false;
 
     const horizontal = Math.hypot(this._toSample.x, this._toSample.z);
     const horizontalCos = Math.cos(
-      THREE.MathUtils.degToRad(Math.max(0, finiteNumber(this.config.detectionHorizontalFOV, 90)) / 2),
+      THREE.MathUtils.degToRad(Math.max(0, finiteNumber(horizontalFOV, finiteNumber(this.config.detectionHorizontalFOV, 90))) / 2),
     );
     if (horizontal < 1e-8) {
       if (horizontalCos > 0) return false;
@@ -182,9 +184,29 @@ export class PlayerDetection {
 
     const verticalAngle = Math.abs(Math.atan2(this._toSample.y, horizontal));
     const verticalHalfAngle = THREE.MathUtils.degToRad(
-      Math.max(0, finiteNumber(this.config.detectionVerticalFOV, 60)) / 2,
+      Math.max(0, finiteNumber(verticalFOV, finiteNumber(this.config.detectionVerticalFOV, 60))) / 2,
     );
     return verticalAngle <= verticalHalfAngle;
+  }
+
+  /** Active-chase visibility probe; shares sampling and occlusion without changing acquisition state. */
+  checkTargetVisibility({ range, horizontalFOV, verticalFOV } = {}, droneCollider = null, player = this._findPlayer()) {
+    this._updateEye();
+    this._updateOrientation();
+    if (!this._playerSamples(player)) return false;
+    let visible = 0;
+    for (let index = 0; index < SAMPLE_COUNT; index++) {
+      const inView = this._withinView(this._samplePoints[index], { range, horizontalFOV, verticalFOV });
+      if (inView && this._rayIsClear(this._samplePoints[index], player, droneCollider)) visible++;
+    }
+    if (visible < Math.ceil(SAMPLE_COUNT * THREE.MathUtils.clamp(
+      finiteNumber(this.config.detectionMinimumVisibleRatio, 0.4), 0, 1,
+    ))) return false;
+    const position = player?.position ?? player?.getPlayerPosition?.();
+    if (position) this.lastKnownPlayerPosition = Array.isArray(position)
+      ? new THREE.Vector3(position[0], position[1], position[2])
+      : new THREE.Vector3(position.x, position.y, position.z);
+    return true;
   }
 
   _rayIsClear(point, player, droneCollider) {
@@ -256,6 +278,10 @@ export class PlayerDetection {
     );
     const detectable = hasSamples && this.visibleRatio >= minimumRatio;
     if (detectable) {
+      const playerPosition = player?.position ?? player?.getPlayerPosition?.();
+      if (playerPosition) this.lastKnownPlayerPosition = Array.isArray(playerPosition)
+        ? new THREE.Vector3(playerPosition[0], playerPosition[1], playerPosition[2])
+        : new THREE.Vector3(playerPosition.x, playerPosition.y, playerPosition.z);
       this.acquireElapsed += elapsed;
       this.lostElapsed = 0;
       if (this.state === DRONE_DETECTION_STATES.UNAWARE

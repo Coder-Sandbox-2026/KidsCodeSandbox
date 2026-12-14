@@ -21,6 +21,8 @@ const DEFAULT_DRONE_AUDIO = Object.freeze({
 });
 
 const MUSIC_MASTER_VOLUME_MULTIPLIER = 0.3;
+const MAX_EXPLOSION_CHARGING_VOICES = 4;
+const EXPLOSION_CHARGING_FADE_SECONDS = 0.03;
 
 export class AudioManager {
   constructor(createAudio = url => new Audio(url), tracks = { Track01, Frozen, RoboticTrack }) {
@@ -37,6 +39,13 @@ export class AudioManager {
     this._audioTowardDrone = new THREE.Vector3();
     this._buffers = new Map();
     this._bufferPromises = new Map();
+    this._explosionChargingGroups = new Map();
+    this._explosionChargingOwnerGroups = new Map();
+    this._explosionChargingVoices = new Set();
+    this._explosionChargingFadeVoice = null;
+    this._explosionChargingBus = null;
+    this._explosionChargingSequence = 0;
+    this._maxExplosionChargingVoices = MAX_EXPLOSION_CHARGING_VOICES;
     this.listener = null;
     this.listenerCamera = null;
     this.siren = null;
@@ -67,6 +76,188 @@ export class AudioManager {
     }
     sound.currentTime = 0;
     this._play(sound);
+  }
+
+  startExplosionCharging(ownerId, frameGroupId) {
+    if (ownerId == null || frameGroupId == null || this._explosionChargingOwnerGroups.has(ownerId)) return false;
+    const groupId = String(frameGroupId);
+    let group = this._explosionChargingGroups.get(groupId);
+    if (!group) {
+      group = { id: groupId, sequence: ++this._explosionChargingSequence, owners: new Set(), voice: null, pending: false, displaced: false };
+      this._explosionChargingGroups.set(groupId, group);
+    }
+    group.owners.add(ownerId);
+    this._explosionChargingOwnerGroups.set(ownerId, group);
+    if (group.voice || group.pending || group.displaced) return true;
+    this._requestExplosionChargingVoice(group);
+    return true;
+  }
+
+  resumeExplosionCharging(ownerId, previousGroupId, resumeFrameGroupId) {
+    const previous = this._explosionChargingGroups.get(String(previousGroupId));
+    const groupId = previous && !previous.displaced ? previous.id : `resume:${String(resumeFrameGroupId)}:${String(previousGroupId)}`;
+    return this.startExplosionCharging(ownerId, groupId) ? groupId : null;
+  }
+
+  releaseExplosionCharging(ownerId) {
+    const group = this._explosionChargingOwnerGroups.get(ownerId);
+    if (!group) return false;
+    this._explosionChargingOwnerGroups.delete(ownerId);
+    group.owners.delete(ownerId);
+    if (group.owners.size === 0) {
+      group.pending = false;
+      this._explosionChargingGroups.delete(group.id);
+      if (group.voice) this._fadeExplosionChargingVoice(group.voice);
+    }
+    return true;
+  }
+
+  _requestExplosionChargingVoice(group) {
+    if (group.pending || group.displaced || group.owners.size === 0) return;
+    group.pending = true;
+    this._loadBuffer('charging', charging).then(buffer => {
+      group.pending = false;
+      if (!buffer || this._explosionChargingGroups.get(group.id) !== group || group.owners.size === 0 || group.displaced) {
+        if (this._explosionChargingGroups.get(group.id) === group && group.owners.size === 0) this._explosionChargingGroups.delete(group.id);
+        return;
+      }
+      this._playExplosionChargingGroup(group, buffer);
+    });
+  }
+
+  _playExplosionChargingGroup(group, buffer) {
+    if (group.voice || group.displaced || group.owners.size === 0) return;
+    const listener = this.listener;
+    const context = listener?.context;
+    if (!context?.createBufferSource || !context?.createGain) return;
+    let source;
+    let gain;
+    try {
+      source = context.createBufferSource();
+      gain = context.createGain();
+      source.buffer = buffer;
+      source.loop = true;
+      gain.gain.setValueAtTime?.(0, context.currentTime);
+      gain.connect(this._getExplosionChargingBus(context));
+      source.connect(gain);
+    } catch {
+      try { source?.disconnect?.(); gain?.disconnect?.(); } catch { /* partially connected */ }
+      return;
+    }
+
+    const maximum = Math.max(1, Math.floor(Number(this._maxExplosionChargingVoices) || MAX_EXPLOSION_CHARGING_VOICES));
+    if (this._explosionChargingVoices.size >= maximum) {
+      const oldest = [...this._explosionChargingVoices].sort((a, b) => a.sequence - b.sequence)[0];
+      if (oldest) {
+        oldest.group.displaced = true;
+        oldest.group.voice = null;
+        this._fadeExplosionChargingVoice(oldest, false);
+      }
+    }
+
+    const voice = {
+      group, source, gain, sequence: group.sequence, disposed: false,
+      ramp: { from: 0, target: 0, start: context.currentTime, end: context.currentTime },
+    };
+    group.voice = voice;
+    this._explosionChargingVoices.add(voice);
+    source.onended = () => this._disposeExplosionChargingVoice(voice);
+    try { source.start(); } catch {
+      this._disposeExplosionChargingVoice(voice);
+      group.voice = null;
+      group.displaced = true;
+      return;
+    }
+    this._normalizeExplosionChargingMix();
+  }
+
+  _getExplosionChargingBus(context) {
+    if (this._explosionChargingBus?.context === context) return this._explosionChargingBus;
+    const bus = context.createGain();
+    bus.gain.setValueAtTime?.(1, context.currentTime);
+    bus.connect(this.listener?.getInput?.() || context.destination);
+    this._explosionChargingBus = bus;
+    return bus;
+  }
+
+  _currentExplosionChargingGain(voice, now) {
+    const { from, target, start, end } = voice.ramp;
+    if (end <= start || now >= end) return target;
+    if (now <= start) return from;
+    return from + (target - from) * ((now - start) / (end - start));
+  }
+
+  _scheduleExplosionChargingGain(voice, target, now, end) {
+    const param = voice.gain?.gain;
+    if (!param || voice.disposed) return;
+    const from = this._currentExplosionChargingGain(voice, now);
+    try {
+      param.cancelScheduledValues?.(now);
+      param.setValueAtTime?.(from, now);
+      if (end > now) param.linearRampToValueAtTime?.(target, end);
+      else param.setValueAtTime?.(target, now);
+    } catch { /* gain automation may be unavailable in test/headless contexts */ }
+    voice.ramp = { from, target, start: now, end };
+  }
+
+  _normalizeExplosionChargingMix() {
+    const context = this.listener?.context;
+    if (!context) return;
+    const now = context.currentTime;
+    const end = now + EXPLOSION_CHARGING_FADE_SECONDS;
+    const activeCount = this._explosionChargingVoices.size;
+    const activeTarget = activeCount ? 1 / activeCount : 0;
+    for (const voice of this._explosionChargingVoices) this._scheduleExplosionChargingGain(voice, activeTarget, now, end);
+    if (this._explosionChargingFadeVoice) this._scheduleExplosionChargingGain(this._explosionChargingFadeVoice, 0, now, end);
+  }
+
+  _fadeExplosionChargingVoice(voice, normalize = true) {
+    if (voice.disposed) return;
+    this._explosionChargingVoices.delete(voice);
+    if (voice.group.voice === voice) voice.group.voice = null;
+    if (this._explosionChargingFadeVoice && this._explosionChargingFadeVoice !== voice) {
+      this._stopExplosionChargingVoice(this._explosionChargingFadeVoice);
+    }
+    this._explosionChargingFadeVoice = voice;
+    const context = this.listener?.context;
+    if (!context) { this._stopExplosionChargingVoice(voice); return; }
+    const now = context.currentTime;
+    const end = now + EXPLOSION_CHARGING_FADE_SECONDS;
+    if (normalize) this._normalizeExplosionChargingMix();
+    try { voice.source.stop(end); } catch { this._disposeExplosionChargingVoice(voice); }
+  }
+
+  _stopExplosionChargingVoice(voice) {
+    if (!voice || voice.disposed) return;
+    this._explosionChargingVoices.delete(voice);
+    if (this._explosionChargingFadeVoice === voice) this._explosionChargingFadeVoice = null;
+    if (voice.group.voice === voice) voice.group.voice = null;
+    try { voice.source.stop(); } catch { /* already stopped */ }
+    this._disposeExplosionChargingVoice(voice);
+  }
+
+  _disposeExplosionChargingVoice(voice) {
+    if (!voice || voice.disposed) return;
+    voice.disposed = true;
+    this._explosionChargingVoices.delete(voice);
+    if (this._explosionChargingFadeVoice === voice) this._explosionChargingFadeVoice = null;
+    if (voice.group.voice === voice) voice.group.voice = null;
+    try { voice.source.disconnect?.(); voice.gain.disconnect?.(); } catch { /* already disconnected */ }
+    this._normalizeExplosionChargingMix();
+  }
+
+  stopExplosionChargingVoices() {
+    for (const group of this._explosionChargingGroups.values()) {
+      group.pending = false;
+      group.displaced = true;
+      group.voice = null;
+      group.owners.clear();
+    }
+    this._explosionChargingGroups.clear();
+    this._explosionChargingOwnerGroups.clear();
+    for (const voice of [...this._explosionChargingVoices]) this._stopExplosionChargingVoice(voice);
+    if (this._explosionChargingFadeVoice) this._stopExplosionChargingVoice(this._explosionChargingFadeVoice);
+    this._explosionChargingFadeVoice = null;
   }
 
   playMusic(name = 'Track01') {
@@ -121,24 +312,34 @@ export class AudioManager {
     if (!this.listener) this.listener = new THREE.AudioListener();
     if (this.listener.parent !== camera) camera.add(this.listener);
     this.listenerCamera = camera;
+    // Decode this shared asset while the audio context is already available.
+    this._loadBuffer('charging', charging);
+    for (const group of this._explosionChargingGroups.values()) {
+      if (group.owners.size && !group.voice && !group.pending && !group.displaced) this._requestExplosionChargingVoice(group);
+    }
     return this.listener;
   }
 
   resume() {
     const context = this.listener?.context;
-    if (context?.state === 'suspended') context.resume?.().catch?.(() => {});
+    if (context?.state !== 'suspended') return;
+    try { context.resume?.()?.catch?.(() => {}); } catch { /* Browser autoplay policy may reject synchronously. */ }
   }
 
   _loadBuffer(name, url) {
     if (this._buffers.has(name)) return Promise.resolve(this._buffers.get(name));
     if (this._bufferPromises.has(name)) return this._bufferPromises.get(name);
-    const promise = new Promise((resolve, reject) => {
-      try {
-        new THREE.AudioLoader().load(url, buffer => {
-          this._buffers.set(name, buffer);
-          resolve(buffer);
-        }, undefined, reject);
-      } catch (error) { reject(error); }
+    const load = name === 'charging'
+      ? this._fetchAndDecodeExplosionCharging(url)
+      : new Promise((resolve, reject) => {
+        try {
+          new THREE.AudioLoader().load(url, resolve, undefined, reject);
+        } catch (error) { reject(error); }
+      });
+    const promise = load.then(buffer => {
+      if (!buffer) throw new Error(`${name} audio decode returned no buffer.`);
+      this._buffers.set(name, buffer);
+      return buffer;
     }).catch(error => {
       this._bufferPromises.delete(name);
       console.warn(`[audio] Could not load ${name}:`, error);
@@ -146,6 +347,26 @@ export class AudioManager {
     });
     this._bufferPromises.set(name, promise);
     return promise;
+  }
+
+  async _fetchAndDecodeExplosionCharging(url) {
+    const context = this.listener?.context;
+    if (!context?.decodeAudioData) throw new Error('AudioContext is unavailable for charging audio decode.');
+    const response = await fetch(url, { cache: 'no-store' });
+    const bytes = await response.arrayBuffer();
+    if (response.status === 206) {
+      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') || '');
+      if (!range || Number(range[1]) !== 0 || Number(range[2]) !== Number(range[3]) - 1 || bytes.byteLength !== Number(range[3])) {
+        throw new Error('Charging audio response was an incomplete byte range.');
+      }
+    } else if (response.status !== 200) {
+      throw new Error(`Charging audio request returned HTTP ${response.status}.`);
+    }
+    const contentLength = response.headers.get('content-length');
+    if (contentLength && Number(contentLength) !== bytes.byteLength) {
+      throw new Error('Charging audio response length did not match Content-Length.');
+    }
+    return context.decodeAudioData(bytes.slice(0));
   }
 
   preloadForLevel({ drones = false, keys = false } = {}) {
@@ -344,8 +565,14 @@ export class AudioManager {
     } catch { /* WebAudio automation is optional in test/headless environments. */ }
   }
 
-  stopSfx() {
-    for (const sound of this.sounds.values()) { sound.pause(); sound.currentTime = 0; }
+  stopSfx(name = null) {
+    const sounds = name ? [this.sounds.get(name)] : this.sounds.values();
+    for (const sound of sounds) {
+      if (!sound) continue;
+      sound.pause();
+      sound.currentTime = 0;
+    }
+    if (name == null || name === 'charging') this.stopExplosionChargingVoices();
   }
 
   /** Stop effects and positional sources while preserving background music. */
