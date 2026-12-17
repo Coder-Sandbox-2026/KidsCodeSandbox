@@ -479,3 +479,31 @@ test('a model without a camera attachment skips firing instead of throwing', () 
   assert.equal(h.system.projectiles.some(item => item.active), false);
   h.system.dispose();
 });
+
+ test('laser hits on drones request horizontal knockback without injury', () => {
+  const h = makeHarness();
+  const hits = [];
+  const target = { collisionInfo: { collider: { handle: 81 }, body: { handle: 82 } },
+    applyLaserKnockback: velocity => hits.push(velocity),
+    triggerInjuredFall: () => assert.fail('laser must not injure drone') };
+  h.system._controllers.push(target);
+  h.system._applyHit({ direction: new THREE.Vector3(0, 0.5, 1), shooter: h.controller },
+    { handle: 81, parent: () => target.collisionInfo.body }, new THREE.Vector3());
+  assert.deepEqual(hits, [{ x: 0, y: 0, z: 1.5 }]);
+  h.system.dispose();
+});
+
+test('horse laser hits use the horse knockback handler, not point impulse', () => {
+  const h = makeHarness();
+  const hits = [];
+  const body = { handle: 83, isDynamic: () => true,
+    applyImpulseAtPoint: () => assert.fail('laser must not apply torque to horse') };
+  h.engine.studentHorses = { instances: new Map([[1, { controller: { body,
+    applyLaserKnockback: (direction, speed) => hits.push({ direction, speed }) } }]]) };
+  const direction = new THREE.Vector3(0, 0, 1);
+  h.system._applyHit({ direction, shooter: h.controller },
+    { handle: 84, parent: () => body }, new THREE.Vector3());
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].speed, 3.5 * 0.35);
+  h.system.dispose();
+});

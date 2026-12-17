@@ -167,6 +167,31 @@ export class HorseController extends GroundNPCController {
 
   initializeGrounding() { super.initializeGrounding(); }
 
+  /** Brief horizontal, center-of-mass laser knockback without impact torque. */
+  applyLaserKnockback(direction, speed) {
+    if (!this.body?.isValid?.() || this.hasSustainedExternalForce()) return false;
+    const mass = Math.max(0.1, Number(this.body.mass?.()) || 1);
+    this.body.applyImpulse({ x: direction.x * speed * mass, y: 0,
+      z: direction.z * speed * mass }, true);
+    this.body.setAngvel?.({ x: 0, y: 0, z: 0 }, true);
+    this.restoreUprightBodyOrientation();
+    this._laserKnockbackRemaining = 0.2;
+    return true;
+  }
+
+  _steerAndMove(dt) {
+    if ((this._laserKnockbackRemaining ?? 0) > 0 && !this.externalForceActive) {
+      this._laserKnockbackRemaining = Math.max(0, this._laserKnockbackRemaining - dt);
+      const velocity = this.body.linvel();
+      this.motorVelocity = { x: velocity.x, z: velocity.z };
+      this.body.setAngvel?.({ x: 0, y: 0, z: 0 }, true);
+      this.restoreUprightBodyOrientation();
+      return;
+    }
+    this._laserKnockbackRemaining = 0;
+    super._steerAndMove(dt);
+  }
+
   beforePhysics(dt) {
     if (!this.chaseEnabled) {
       this._cancelPursuit();

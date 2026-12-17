@@ -1015,6 +1015,12 @@ export class DroneController {
     return true;
   }
 
+  /** Laser hits reuse the collision-aware stabilized displacement, never injury. */
+  applyLaserKnockback(velocity) {
+    if (!this.valid || this._isInjuredState() || this.caughtSequenceActive) return false;
+    return this.addTornadoFlightAcceleration(new THREE.Vector3(velocity.x, 0, velocity.z), 1);
+  }
+
   getTornadoControlledVelocity() {
     const body = this._injuredBody();
     if (body?.isDynamic?.()) return body.linvel?.() ?? { x: 0, y: 0, z: 0 };

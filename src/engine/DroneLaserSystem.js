@@ -981,23 +981,25 @@ export class DroneLaserSystem {
     const npc = this._findDroneController(collider);
     if (npc && npc !== projectile.shooter) {
       const strength = Math.max(0, Number(this.config.npcKnockbackSpeed) || 1.5);
-      npc.triggerInjuredFall?.({
-        linearVelocity: {
-          x: projectile.direction.x * strength,
-          y: Math.max(0.4, projectile.direction.y * strength + 0.5),
-          z: projectile.direction.z * strength,
-        },
-        angularVelocity: {
-          x: projectile.direction.z * strength * 0.08,
-          y: 0,
-          z: -projectile.direction.x * strength * 0.08,
-        },
+      npc.applyLaserKnockback?.({
+        x: projectile.direction.x * strength,
+        y: 0,
+        z: projectile.direction.z * strength,
       });
       return;
     }
 
     if (body?.isDynamic?.()) {
       const actor = physics?.actorFromColliderHandle?.(collider.handle);
+      // Horses have multiple colliders; match their registered rigid body.
+      for (const record of this.engine?.studentHorses?.instances?.values?.() ?? []) {
+        if (record.controller?.body === body
+          || (bodyHandle(body) !== undefined && bodyHandle(record.controller?.body) === bodyHandle(body))) {
+          record.controller.applyLaserKnockback?.(projectile.direction,
+            Math.max(0, Number(this.config.dynamicObjectImpulsePerMass) || 3.5) * 0.35);
+          return;
+        }
+      }
       const actorKind = actor?._actorKind ?? actor?.kind;
       const npcScale = actor && actor !== player
         && (actor.isNPC === true || (actorKind && actorKind !== 'object' && actorKind !== 'player'))
