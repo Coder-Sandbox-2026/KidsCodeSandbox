@@ -68,6 +68,7 @@ export class HorseController extends GroundNPCController {
     this.patrolSpeed = Number.isFinite(config.patrolSpeed) ? config.patrolSpeed : this.horseConfig.patrolSpeed;
     this.chaseSpeed = Number.isFinite(config.chaseSpeed) ? config.chaseSpeed : this.horseConfig.chaseSpeed;
     this.chaseEnabled = config.chase === true;
+    this.wanderEnabled = true;
     this.pursuitMode = 'IDLE';
     this.searchElapsed = 0;
     this.routeRefreshElapsed = Infinity;
@@ -208,7 +209,7 @@ export class HorseController extends GroundNPCController {
       this.idleAnimationRemaining = randomBetween(4, 7);
     }
     this.idleRemaining -= dt;
-    if (this.idleRemaining <= 0) this._chooseWanderDestination();
+    if (this.idleRemaining <= 0 && this.wanderEnabled && this.horseConfig.wanderRadius > 0) this._chooseWanderDestination();
   }
 
   _cancelPursuit() {
@@ -415,6 +416,53 @@ export class HorseController extends GroundNPCController {
     this.actualHeading = heading;
   }
 
+  setWanderRange(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new TypeError('Horse range must be a finite number that is 0 or greater.');
+    }
+    this.horseConfig.wanderRadius = value;
+    if (!this.studentWaypointSystem && this.pursuitMode === 'IDLE' && this.destination
+      && (value === 0 || Math.hypot(this.destination.x - this.spawnPosition.x,
+        this.destination.z - this.spawnPosition.z) > value)) this._clearWanderRoute();
+  }
+
+  _clearWanderRoute() {
+    this.destination = null;
+    this.route = null;
+    this.routeIndex = 0;
+    this.blockedElapsed = 0;
+    this.movementElapsed = 0;
+    this._wasTravelling = false;
+    this.idleRemaining = randomBetween(this.horseConfig.idleMinSeconds, this.horseConfig.idleMaxSeconds);
+  }
+
+  wander(resetOrigin = false) {
+    if (typeof resetOrigin !== 'boolean') throw new TypeError('wander() accepts one optional true or false value.');
+    if (resetOrigin && this.grounded && !this.externalForceActive && this.landingElapsed <= 0) {
+      this.spawnPosition.copy(this.position);
+    }
+    const wasWaypoint = Boolean(this.studentWaypointSystem);
+    this.studentWaypointSystem = null;
+    this.studentWaypointTargetId = null;
+    this.studentWaypointAttemptedTargetId = null;
+    this.patrolIdleScheduler?.dispose();
+    this.patrolIdleScheduler = null;
+    this._patrolRestAnimation = null;
+    this._patrolRestRemaining = 0;
+    this.wanderEnabled = true;
+    if (this.pursuitMode === 'IDLE' && (wasWaypoint || resetOrigin || !this.destination)) this._clearWanderRoute();
+    this.idleAnimationRemaining = randomBetween(4, 7);
+  }
+
+  setWanderMode(enabled) {
+    if (typeof enabled !== 'boolean') throw new TypeError('Horse wander mode must be true or false.');
+    if (enabled) this.wander();
+    else {
+      this.wanderEnabled = false;
+      if (!this.studentWaypointSystem && this.pursuitMode === 'IDLE') this._clearWanderRoute();
+    }
+  }
+
   followWaypoint(system, idleFrequency = 0) {
     this.setPatrolIdleFrequency(idleFrequency);
     this.studentWaypointSystem = system;
@@ -498,11 +546,12 @@ export class HorseController extends GroundNPCController {
   }
 
   _chooseWanderDestination() {
+    if (!this.wanderEnabled || this.horseConfig.wanderRadius <= 0) return false;
     const current = this.position;
     const nav = this.navigation;
     for (let attempt = 0; attempt < this.horseConfig.destinationAttempts; attempt++) {
       const angle = Math.random() * Math.PI * 2;
-      const radius = randomBetween(2.2, this.horseConfig.wanderRadius);
+      const radius = randomBetween(Math.min(2.2, this.horseConfig.wanderRadius), this.horseConfig.wanderRadius);
       const candidate = new THREE.Vector3(
         this.spawnPosition.x + Math.cos(angle) * radius,
         current.y,
@@ -516,7 +565,7 @@ export class HorseController extends GroundNPCController {
         });
         for (const surface of surfaces) {
           const destination = surface.position;
-          if (Math.hypot(destination.x - this.spawnPosition.x, destination.z - this.spawnPosition.z) > this.horseConfig.wanderRadius + 0.5) continue;
+          if (Math.hypot(destination.x - this.spawnPosition.x, destination.z - this.spawnPosition.z) > this.horseConfig.wanderRadius + 1e-6) continue;
           const route = nav.findPath(current, destination);
           if (!route?.length || route.selectedDropLinks?.length || !this._routeHasClearance(route)) continue;
           this.setDestination(destination, route);

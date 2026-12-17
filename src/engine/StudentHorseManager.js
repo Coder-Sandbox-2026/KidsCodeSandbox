@@ -191,7 +191,11 @@ export class StudentHorseManager {
     const patrolSpeed = this._validateSpeed('patrolSpeed', options.patrolSpeed ?? HORSE_CONFIG.patrolSpeed, 10);
     const defaultChaseSpeed = Math.max(HORSE_CONFIG.chaseSpeed, patrolSpeed + 1);
     const chaseSpeed = this._validateSpeed('chaseSpeed', options.chaseSpeed ?? defaultChaseSpeed, 15);
-    return { scaleVector, yaw, behavior: { chase: options.chase ?? false, patrolSpeed, chaseSpeed } };
+    const range = options.range === undefined ? HORSE_CONFIG.wanderRadius : options.range;
+    if (typeof range !== 'number' || !Number.isFinite(range) || range < 0) {
+      throw new TypeError('Horse range must be a finite number that is 0 or greater.');
+    }
+    return { scaleVector, yaw, behavior: { chase: options.chase ?? false, patrolSpeed, chaseSpeed, range } };
   }
 
   _validateSpeed(name, value, maximum) {
@@ -296,7 +300,7 @@ export class StudentHorseManager {
       controller = new HorseController(root, gameObject, this.engine, {
         animations,
         config: {
-          chase: behavior.chase, patrolSpeed: behavior.patrolSpeed, chaseSpeed: behavior.chaseSpeed,
+          chase: behavior.chase, patrolSpeed: behavior.patrolSpeed, chaseSpeed: behavior.chaseSpeed, wanderRadius: behavior.range,
           detectionStaggerIndex: root.userData.studentHorseSlot,
           detectionInitialDelay: (root.userData.studentHorseSlot % 8) / (8 * HORSE_CONFIG.detectionUpdateRate),
         },
@@ -342,6 +346,12 @@ export class StudentHorseManager {
           controller.lostVisibilityElapsed = 0;
         }
       },
+      get range() { return controller.horseConfig.wanderRadius; },
+      set range(value) { controller.setWanderRange(value); },
+      get movementMode() { return controller.studentWaypointSystem ? 'waypoint' : controller.wanderEnabled ? 'wander' : 'idle'; },
+      wander(resetOrigin = false) { controller.wander(resetOrigin); return handle; },
+      setWanderRange(value) { controller.setWanderRange(value); return handle; },
+      setWanderMode(enabled) { controller.setWanderMode(enabled); return handle; },
       get patrolSpeed() { return controller.patrolSpeed; },
       set patrolSpeed(value) { controller.patrolSpeed = manager._validateSpeed('patrolSpeed', value, 10); },
       get chaseSpeed() { return controller.chaseSpeed; },
