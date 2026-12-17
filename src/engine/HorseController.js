@@ -35,6 +35,8 @@ export const HORSE_CONFIG = Object.freeze({
   chaseResumeDistance: 2.6,
   patrolSpeed: 2,
   chaseSpeed: 6,
+  gallopAnimationEnterSpeed: 3.5,
+  gallopAnimationExitSpeed: 2.8,
   gallopEnterDistance: 7,
   gallopExitDistance: 5,
   walkAnimationMinSpeed: 0.65,
@@ -805,8 +807,12 @@ export class HorseController extends GroundNPCController {
       // Keep the pose responsive while Rapier alone owns the Horse's motion.
       if (!currentHitReaction) this._play('Idle', 0.2, true, 1);
     } else if (this._shouldPlayLocomotion(dt)) {
-      const galloping = this.pursuitMode === 'CHASE' && this.chaseGait === 'GALLOP'
-        && !(this.state === 'TURNING' && this.actualHorizontalSpeed < this.horseConfig.locomotionStartSpeed);
+      // Visual gait follows measured movement, independently of pursuit decisions.
+      const gallopThreshold = this.currentAnimation === 'Gallop'
+        ? this.horseConfig.gallopAnimationExitSpeed
+        : this.horseConfig.gallopAnimationEnterSpeed;
+      const galloping = this.actions.has('Gallop')
+        && this.actualHorizontalSpeed >= gallopThreshold;
       if (galloping) {
         this._playLocomotion('Gallop', dt, this.horseConfig.gallopAnimationReferenceSpeed,
           this.horseConfig.gallopAnimationMinSpeed, this.horseConfig.gallopAnimationMaxSpeed);
