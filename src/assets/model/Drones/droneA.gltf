@@ -232,17 +232,17 @@
     {
       "mimeType": "image/ktx2",
       "name": "Image_2",
-      "uri": "textures/Image_2_e6f536c1949f2a57_dedd1cfbbc7f.ktx2"
+      "uri": "textures/Image_2.ktx2"
     },
     {
       "mimeType": "image/ktx2",
       "name": "Image_1",
-      "uri": "textures/Image_1_ce884808de88a909_363801b7691a.ktx2"
+      "uri": "textures/Image_1.ktx2"
     },
     {
       "mimeType": "image/ktx2",
       "name": "drone_texture",
-      "uri": "textures/drone_texture_ff8458435adf46b7_dedd1cfbbc7f.ktx2"
+      "uri": "textures/drone_texture.ktx2"
     }
   ],
   "accessors": [
