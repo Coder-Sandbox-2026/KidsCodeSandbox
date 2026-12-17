@@ -16,6 +16,10 @@ export const HORSE_CONFIG = Object.freeze({
   navProjectionDistance: 0.85,
   blockedTimeout: 0.55,
   walkCrossfade: 0.2,
+  locomotionStartSpeed: 0.28,
+  locomotionStopSpeed: 0.15,
+  locomotionStopDelay: 0.12,
+  turnAnimationSpeed: 0.45,
   idleCrossfade: 0.25,
   jumpToIdleSeconds: 1.1,
   detectionRange: 12,
@@ -73,6 +77,8 @@ export class HorseController extends GroundNPCController {
     this.targetVisible = false;
     this.chaseGait = 'WALK';
     this.animationPlaybackSpeed = 1;
+    this._locomotionStopElapsed = 0;
+    this._walkResume = null;
     this.pursuitTarget = null;
     this.pursuitHolding = false;
     this.pursuitCandidateIndex = 0;
@@ -137,14 +143,20 @@ export class HorseController extends GroundNPCController {
       return true;
     }
     const previous = this.actions.get(this.currentAnimation);
+    if (this.currentAnimation === 'Walk' && previous) {
+      this._walkResume = { time: previous.time, at: this.mixer.time };
+    }
     next.reset();
+    if (name === 'Walk' && this._walkResume && this.mixer.time - this._walkResume.at < 0.35) {
+      next.time = this._walkResume.time;
+    }
     this._finishedAnimations.delete(name);
     next.enabled = true;
     next.clampWhenFinished = !repeat;
     next.setLoop(repeat ? LoopRepeat : LoopOnce, repeat ? Infinity : 1);
     next.timeScale = timeScale;
     next.play();
-    if (previous) previous.crossFadeTo(next, Math.max(0, fade), true);
+    if (previous) previous.crossFadeTo(next, Math.max(0, fade), false);
     else next.fadeIn(Math.max(0, fade));
     this.currentAnimation = name;
     return true;
@@ -677,6 +689,20 @@ export class HorseController extends GroundNPCController {
     return true;
   }
 
+  _shouldPlayLocomotion(dt) {
+    const active = this.currentAnimation === 'Walk' || this.currentAnimation === 'Gallop';
+    const turning = this.state === 'TURNING' && Boolean(this.destination);
+    const moving = ['WALKING', 'TURNING', 'RUNNING'].includes(this.state)
+      && this.actualHorizontalSpeed > (active ? this.horseConfig.locomotionStopSpeed : this.horseConfig.locomotionStartSpeed);
+    if (turning || moving) {
+      this._locomotionStopElapsed = 0;
+      return true;
+    }
+    this._locomotionStopElapsed += dt;
+    return active && Boolean(this.destination)
+      && this._locomotionStopElapsed < this.horseConfig.locomotionStopDelay;
+  }
+
   _selectAnimation(dt, previousState) {
     if (this._uprightAnimationRecovery) {
       this._advanceUprightAnimationRecovery(dt);
@@ -729,9 +755,9 @@ export class HorseController extends GroundNPCController {
     } else if (this.externalForceActive || this.state === 'RECOVERING') {
       // Keep the pose responsive while Rapier alone owns the Horse's motion.
       if (!currentHitReaction) this._play('Idle', 0.2, true, 1);
-    } else if (this.actualHorizontalSpeed > 0.28
-      && (this.state === 'WALKING' || this.state === 'TURNING')) {
-      const galloping = this.pursuitMode === 'CHASE' && this.chaseGait === 'GALLOP';
+    } else if (this._shouldPlayLocomotion(dt)) {
+      const galloping = this.pursuitMode === 'CHASE' && this.chaseGait === 'GALLOP'
+        && !(this.state === 'TURNING' && this.actualHorizontalSpeed < this.horseConfig.locomotionStartSpeed);
       if (galloping) {
         this._playLocomotion('Gallop', dt, this.horseConfig.gallopAnimationReferenceSpeed,
           this.horseConfig.gallopAnimationMinSpeed, this.horseConfig.gallopAnimationMaxSpeed);
@@ -761,7 +787,10 @@ export class HorseController extends GroundNPCController {
   }
 
   _playLocomotion(name, dt, referenceSpeed, minimum, maximum) {
-    const desired = clamp(this.actualHorizontalSpeed / Math.max(0.1, referenceSpeed), minimum, maximum);
+    const desired = name === 'Walk' && this.state === 'TURNING'
+      && this.actualHorizontalSpeed < this.horseConfig.locomotionStartSpeed
+      ? this.horseConfig.turnAnimationSpeed
+      : clamp(this.actualHorizontalSpeed / Math.max(0.1, referenceSpeed), minimum, maximum);
     const alpha = 1 - Math.exp(-Math.max(0, dt) / Math.max(0.01, 1 / this.horseConfig.animationSpeedSmoothing));
     this.animationPlaybackSpeed += (desired - this.animationPlaybackSpeed) * alpha;
     this._play(name, this.horseConfig.walkCrossfade, true, this.animationPlaybackSpeed);
