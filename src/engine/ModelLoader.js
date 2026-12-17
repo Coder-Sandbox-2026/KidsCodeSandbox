@@ -10,6 +10,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import {
   basisTranscoderPath, cakeUrl, goldCoinUrl, goldStarUrl, redKeyUrl, greenKeyUrl, yellowKeyUrl, blueKeyUrl, platformerTextureUrl,
+  redKeyBinUrl, greenKeyBinUrl, yellowKeyBinUrl, blueKeyBinUrl,
   droneAUrl, droneABinUrl, droneTextureUrl, droneImage1Url, droneImage2Url,
   droneImage1PngUrl, droneImage2PngUrl, droneTexturePngUrl,
   horseUrl, horseBinUrl,
@@ -78,6 +79,10 @@ export class ModelLoader {
     this._gltf = new GLTFLoader();
     this._gltf.manager.setURLModifier((url) => {
       const normalized = decodeURIComponent(url).replaceAll('\\', '/');
+      if (normalized === 'keyRed.bin' || normalized.endsWith('/keyRed.bin')) return redKeyBinUrl;
+      if (normalized === 'keyGreen.bin' || normalized.endsWith('/keyGreen.bin')) return greenKeyBinUrl;
+      if (normalized === 'keyYellow.bin' || normalized.endsWith('/keyYellow.bin')) return yellowKeyBinUrl;
+      if (normalized === 'keyBlue.bin' || normalized.endsWith('/keyBlue.bin')) return blueKeyBinUrl;
       return normalized.endsWith('/textures/platformer_texture3.ktx2') ? platformerTextureUrl : url;
     });
     this._ktx2 = null;
