@@ -56,7 +56,7 @@ test('createHorse is available to student programs and cleanup removes the NPC',
 
   const scope = api.buildScope(run, { onCall: name => calls.push(name) });
   const horse = scope.createHorse({ position: [5, 0, 0], name: 'Clover', scale: 25,
-    chase: true, patrolSpeed: 2.5, chaseSpeed: 6.5 });
+    chase: true, patrolSpeed: 2.5, chaseSpeed: 6.5, range: 12 });
   assert.equal(horse.name, 'Clover');
   assert.equal(horse.id, 1);
   assert.ok(Math.abs(horse.position.y) < 0.02);
@@ -66,6 +66,17 @@ test('createHorse is available to student programs and cleanup removes the NPC',
   assert.equal(horse.chase, true);
   assert.equal(horse.patrolSpeed, 2.5);
   assert.equal(horse.chaseSpeed, 6.5);
+  assert.equal(horse.range, 12);
+  assert.equal(horse.movementMode, 'wander');
+  assert.equal(horse.setWanderRange(3), horse);
+  assert.equal(horse.range, 3);
+  assert.throws(() => { horse.range = -1; }, TypeError);
+  assert.throws(() => horse.setWanderMode('false'), TypeError);
+  horse.setWanderMode(false);
+  assert.equal(horse.movementMode, 'idle');
+  assert.equal(horse.wander(), horse);
+  assert.equal(horse.movementMode, 'wander');
+  horse.range = 8;
   assert.deepEqual(manager.instances.get(horse.id).root.scale.toArray(), [0.5, 0.5, 0.5]);
   assert.ok(manager.instances.get(horse.id).dimensions.halfLength > 1,
     'collider clearance should match the fixed half-size model');
