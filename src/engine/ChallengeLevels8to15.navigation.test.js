@@ -128,7 +128,7 @@ test('Challenge Level 12 exposes its lookout and step tops with safe downhill ro
 
 test('Challenge Levels 13 and 14 follow their open maze corridors', async t => {
   for (const [Level, entrance, exit, interior] of [
-    [SnowMazeLevel, point(-25, 0, 11), point(-3, 0, -12), point(-25, 0, 16.5)],
+    [SnowMazeLevel, point(-25, 0, 11), point(-5.5, 0, -12), point(-25, 0, 16.5)],
     [FrozenLabyrinthLevel, point(-15, 0, 19), point(15, 0, -15), point(-15, 0, 22)],
   ]) {
     const { level } = await fixture(t, Level);

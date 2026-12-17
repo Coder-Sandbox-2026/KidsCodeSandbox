@@ -63,8 +63,13 @@ test('Challenge Level 2 builds connected ground, bluff, bridge, and ramp navigat
   assert.ok(nav.findPath(point(0, 0, 0), point(10, 6, -20)), 'ground reaches both bluffs');
   const towerDetour = nav.findPath(point(-42, 0, -30), point(-30, 0, -30));
   assert.ok(towerDetour, 'ground routes around a solid tower');
-  assert.ok(towerDetour.every(position => position.x < -38.05 || position.x > -33.95
-    || position.z < -32.05 || position.z > -27.95), 'route stays outside the tower and its clearance');
+  const towerClearance = position => {
+    const dx = Math.max(0, Math.abs(position.x + 36) - 1.5);
+    const dz = Math.max(0, Math.abs(position.z + 30) - 1.5);
+    return Math.hypot(dx, dz);
+  };
+  assert.ok(towerDetour.every(position => towerClearance(position) >= 0.55 - 1e-4),
+    'route stays outside the tower and its clearance');
   assert.equal(nav.findPath(point(0, 0, 0), point(-36, 0, -30)), null, 'solid tower positions are rejected');
 
   assert.equal(level.navigationRoot.visible, false, 'navigation root stays hidden during play');

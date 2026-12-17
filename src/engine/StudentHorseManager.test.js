@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import * as THREE from 'three';
 import { PhysicsManager } from './PhysicsManager.js';
-import { StudentHorseManager } from './StudentHorseManager.js';
 import { StudentDroneManager } from './StudentDroneManager.js';
 import { HORSE_MODEL } from './horseConstants.js';
 import { DRONE_A_MODEL } from './droneConstants.js';
@@ -16,6 +16,20 @@ import { studentCreationOptions, studentObject } from '../api/studentTransforms.
 import { GROUND_NPC_COLLISION_GROUPS, GROUND_NPC_PROXY_COLLISION_GROUPS,
   GROUND_NPC_REPLACED_SURFACE_GROUPS, WORLD_COLLISION_GROUPS } from './CollisionGroups.js';
 import { TornadoPhysicsManager } from './TornadoPhysics.js';
+
+// Node does not implement Vite's ?url imports. Resolve the Horse sound asset
+// the same way as the other engine tests that load Vite modules directly.
+const assetHook = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.endsWith('?url')) {
+      const asset = new URL(specifier, context.parentURL).href;
+      return { url: `data:text/javascript,${encodeURIComponent(`export default ${JSON.stringify(asset)}`)}`, shortCircuit: true };
+    }
+    return next(specifier);
+  },
+});
+const { StudentHorseManager } = await import('./StudentHorseManager.js');
+assetHook.deregister();
 
 const CLIP_NAMES = [
   'Attack_Headbutt', 'Attack_Kick', 'Death', 'Eating', 'Gallop', 'Gallop_Jump', 'Idle',
