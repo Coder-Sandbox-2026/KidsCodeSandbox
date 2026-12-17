@@ -9,9 +9,13 @@ import goldCoinUrl from './model/goldCoin.glb?url';
 import cakeUrl from './model/Cake.glb?url';
 import goldStarUrl from './model/GoldStar.glb?url';
 import redKeyUrl from './model/Key Red/keyRed.gltf?url';
+import redKeyBinUrl from './model/Key Red/keyRed.bin?url';
 import greenKeyUrl from './model/Key Green/keyGreen.gltf?url';
+import greenKeyBinUrl from './model/Key Green/keyGreen.bin?url';
 import yellowKeyUrl from './model/Key Yellow/keyYellow.gltf?url';
+import yellowKeyBinUrl from './model/Key Yellow/keyYellow.bin?url';
 import blueKeyUrl from './model/Key Blue/keyBlue.gltf?url';
+import blueKeyBinUrl from './model/Key Blue/keyBlue.bin?url';
 import platformerTextureUrl from './textures/platformer_texture3.ktx2?url';
 import droneAUrl from './model/Drones/droneA.gltf?url';
 import droneABinUrl from './model/Drones/droneA.bin?url';
@@ -26,6 +30,7 @@ import horseBinUrl from './model/Horse/horse.bin?url';
 
 export {
   goldCoinUrl, cakeUrl, goldStarUrl, redKeyUrl, greenKeyUrl, yellowKeyUrl, blueKeyUrl,
+  redKeyBinUrl, greenKeyBinUrl, yellowKeyBinUrl, blueKeyBinUrl,
   platformerTextureUrl, droneAUrl, droneABinUrl, droneTextureUrl, droneImage1Url, droneImage2Url,
   droneImage1PngUrl, droneImage2PngUrl, droneTexturePngUrl,
   horseUrl, horseBinUrl,
