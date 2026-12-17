@@ -48,6 +48,7 @@ export class GameObject extends Actor {
     this._name = mesh.name || '';
     this._onClick = null;
     this._ownsGeometry = opts.ownsGeometry !== false;
+    this._ownsMaterials = opts.ownsMaterials !== false;
     this._stageOwned = opts.stageOwned === true;
     this._tornadoEligible = opts.tornadoEligible === true;
     this._keyColor = opts.keyColor;
@@ -472,8 +473,10 @@ export class GameObject extends Actor {
     this.mesh.traverse((child) => {
       if (!child.isMesh) return;
       if (this._ownsGeometry && child.geometry) child.geometry.dispose();
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      for (const mat of mats) mat?.dispose?.();
+      if (this._ownsMaterials) {
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        for (const mat of mats) mat?.dispose?.();
+      }
     });
     const idx = this.engine.userMeshes.indexOf(this.mesh);
     if (idx !== -1) this.engine.userMeshes.splice(idx, 1);

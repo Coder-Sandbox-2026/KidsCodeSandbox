@@ -3,8 +3,9 @@ import { DRONE_A_MODEL } from './droneConstants.js';
 import { DroneController, resolveStudentDroneSpawn, STUDENT_DRONE_CHASE_CONFIG } from './DroneController.js';
 import { configureImportedShadows } from './importedShadows.js';
 import { resolveStudentObject } from '../api/studentTransforms.js';
+import { STUDENT_NPC_LIMITS, getStudentNPCRegistry } from './StudentNPCRegistry.js';
 
-export const STUDENT_DRONE_LIMIT = 10;
+export const STUDENT_DRONE_LIMIT = STUDENT_NPC_LIMITS.drone;
 
 function vector(value, label) {
   let result;
@@ -21,6 +22,7 @@ export class StudentDroneManager {
   constructor(engine, { limit = STUDENT_DRONE_LIMIT } = {}) {
     this.engine = engine;
     this.limit = limit;
+    this.npcRegistry = getStudentNPCRegistry(engine);
     this.instances = new Map();
     this.nextId = 1;
     this.disposed = false;
@@ -37,12 +39,17 @@ export class StudentDroneManager {
 
   getCameraSpawnPosition() { return this._cameraSpawn(); }
 
-  _resolveSpawn(intended) {
+  _resolveSpawn(intended, reservation) {
     const playerPosition = this.engine.player?.position;
-    const offsets = [
-      [0, 0, 0], [0, 0.25, 0], [0.25, 0, 0], [-0.25, 0, 0],
-      [0, 0, 0.25], [0, 0, -0.25], [0, 0.5, 0],
-    ];
+    const offsets = [[0, 0, 0]];
+    for (let ring = 1; ring <= 5; ring++) {
+      const radius = 1.1 * ring;
+      const count = ring * 8;
+      for (let index = 0; index < count; index++) {
+        const angle = index * Math.PI * 2 / count;
+        offsets.push([Math.cos(angle) * radius, 0, Math.sin(angle) * radius]);
+      }
+    }
     const world = this.engine.physics?.world;
     const shape = this.engine.physics?.RAPIER?.ColliderDesc?.ball?.(0.45)?.shape;
     const rotation = { x: 0, y: 0, z: 0, w: 1 };
@@ -56,7 +63,10 @@ export class StudentDroneManager {
           return !blocked;
         });
       }
-      if (!blocked) return candidate;
+      if (!blocked && !this.npcRegistry.isPositionReserved(candidate, 0.5, reservation)) {
+        this.npcRegistry.setPendingPosition(reservation, candidate, 0.5);
+        return candidate;
+      }
     }
     throw new Error('There is no safe space to place this Drone near the requested position.');
   }
@@ -64,8 +74,18 @@ export class StudentDroneManager {
   create(options = {}) {
     if (this.disposed) throw new Error('Student Drones are unavailable because the game has been disposed.');
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('createDrone() expects an options object.');
-    if (this.instances.size >= this.limit) throw new Error(`You can create up to ${this.limit} Drones in this level.`);
     if (!this.engine.models?.has?.(DRONE_A_MODEL)) throw new Error('DroneA is still loading or is unavailable. Try again after the level finishes loading.');
+
+    const reservation = this.npcRegistry.reserve('drone', this.limit);
+    try {
+      return this._createReserved(options, reservation);
+    } catch (error) {
+      this.npcRegistry.release(reservation);
+      throw error;
+    }
+  }
+
+  _createReserved(options, reservation) {
 
     const id = this.nextId++;
     const intendedSpawn = options.position === undefined ? this._cameraSpawn() : vector(options.position, 'position');
@@ -105,7 +125,7 @@ export class StudentDroneManager {
         physics: this.engine.physics,
         engine: this.engine,
       });
-      spawn = this._resolveSpawn(resolved.position);
+      spawn = this._resolveSpawn(resolved.position, reservation);
     } catch (error) {
       root.removeFromParent();
       throw error;
@@ -147,6 +167,7 @@ export class StudentDroneManager {
     }
     const record = { id, root, controller, behavior, spawn: spawn.clone(), state: 'ready' };
     this.instances.set(id, record);
+    this.npcRegistry.commit(reservation, 'drone', root, spawn, 0.5);
     let destroyed = false;
     const manager = this;
     const handle = {};
@@ -165,14 +186,14 @@ export class StudentDroneManager {
     Object.defineProperties(handle, {
       id: { enumerable: true, value: id },
       movementMode: { enumerable: true, get: () => controller.studentConfiguredMovementMode === 'WAYPOINT' ? 'waypoint' : 'wander' },
-      followWaypoint: { enumerable: true, value(system) {
+      followWaypoint: { enumerable: true, value(system, idleFrequency = 0) {
         system = resolveStudentObject(system);
         const activeManager = manager.engine?.waypointManager;
         if (!system || system.destroyed || system.manager !== activeManager
           || !activeManager?.systems?.has?.(system)) {
           throw new TypeError('followWaypoint() needs an active waypoint system created with createWaypoint() in this level.');
         }
-        controller.followStudentWaypoint(system);
+        controller.followStudentWaypoint(system, idleFrequency);
         return handle;
       } },
       wander: { enumerable: true, value(resetOrigin = false) {
@@ -197,6 +218,7 @@ export class StudentDroneManager {
     const record = this.instances.get(id);
     if (!record) return false;
     this.instances.delete(id);
+    this.npcRegistry.unregister(record.root);
     record.controller.clear();
     record.root.removeFromParent();
     return true;
@@ -210,6 +232,7 @@ export class StudentDroneManager {
     const player = this.engine.player?.position;
     return {
       count: this.instances.size, pending: 0, limit: this.limit,
+      totalCount: this.npcRegistry.instances.size, totalLimit: this.npcRegistry.limits.total,
       activeControllerCount: [...this.instances.values()].filter(({ controller }) => controller.valid).length,
       drones: [...this.instances.values()].map(({ id, root, controller, behavior, spawn }) => ({
         id, spawn: spawn.toArray(), home: controller.studentWanderOrigin?.toArray?.() ?? spawn.toArray(), position: root.getWorldPosition(new THREE.Vector3()).toArray(),
@@ -264,6 +287,7 @@ export class StudentDroneManager {
         absoluteGiveUpDistance: controller.config.detectionRange * STUDENT_DRONE_CHASE_CONFIG.chaseRangeMultiplier
           * STUDENT_DRONE_CHASE_CONFIG.chaseAbsoluteRangeMultiplier,
         activeTargetVisible: controller.studentTargetVisible,
+        headTracking: controller.headTracking?.getDiagnostics?.() ?? { enabled: false },
         engagementBehavior: controller.studentTrackingUnreachable ? 'TRACK_UNREACHABLE'
           : controller.studentMode === 'CHASE' && !controller.studentApproaching ? 'CHASE_HOLD' : controller.studentMode,
         playerReachable: controller.studentPathfindingSucceeded,

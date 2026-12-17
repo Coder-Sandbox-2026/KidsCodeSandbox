@@ -7,6 +7,7 @@
  * the character controller's computed collisions.
  */
 import * as THREE from 'three';
+import { WORLD_COLLISION_GROUPS } from './CollisionGroups.js';
 
 const MOVE_SPEED = 7;
 const JUMP_IMPULSE = 7;
@@ -50,7 +51,8 @@ export class PlayerController {
 
     const colDesc = RAPIER.ColliderDesc.capsule(CAPSULE_HALF_HEIGHT, PLAYER_RADIUS)
       .setMass(70)
-      .setFriction(0.8);
+      .setFriction(0.8)
+      .setCollisionGroups(WORLD_COLLISION_GROUPS);
     this.collider = physics.world.createCollider(colDesc, this.body);
 
     // --- Input listeners ---

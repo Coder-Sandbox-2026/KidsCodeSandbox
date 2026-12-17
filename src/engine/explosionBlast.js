@@ -74,6 +74,7 @@ export function applyRadialImpact(
   center,
   profile,
   power = DEFAULT_POWER,
+  onImpact = null,
 ) {
   if (!profile || !Number.isFinite(profile.radius) || profile.radius <= 0) return;
   if (!Number.isFinite(power) || power < 0) return;
@@ -81,10 +82,14 @@ export function applyRadialImpact(
   for (const { body } of engine.physics?.bodies?.values() ?? []) {
     if (!body.isDynamic()) continue;
     if (affectedDroneBodies.has(body.handle)) continue;
-    const velocity = kick(body.translation(), center, profile, power);
+    // Ground NPC body origins are at hoof height; use their actual mass center
+    // so ground-level impacts fall inside profiles that exclude below-ground hits.
+    const impactPoint = body._isGroundNPC ? (body.worldCom?.() ?? body.translation()) : body.translation();
+    const velocity = kick(impactPoint, center, profile, power);
     if (!velocity) continue;
     const mass = body.mass();
     body.applyImpulse({ x: velocity.x * mass, y: velocity.y * mass, z: velocity.z * mass }, true);
+    if (body._isGroundNPC && typeof onImpact === 'function') onImpact(body, velocity);
   }
   const player = engine.player;
   if (player?.body && player.movementController?.addKnockback) {
@@ -93,6 +98,6 @@ export function applyRadialImpact(
   }
 }
 
-export function applyExplosionBlast(engine, center, radius, power = DEFAULT_POWER) {
-  applyRadialImpact(engine, center, { ...EXPLOSION_IMPACT_PROFILE, radius }, power);
+export function applyExplosionBlast(engine, center, radius, power = DEFAULT_POWER, onImpact = null) {
+  applyRadialImpact(engine, center, { ...EXPLOSION_IMPACT_PROFILE, radius }, power, onImpact);
 }

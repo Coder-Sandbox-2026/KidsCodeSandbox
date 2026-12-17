@@ -7,13 +7,17 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import {
   basisTranscoderPath, cakeUrl, goldCoinUrl, goldStarUrl, redKeyUrl, greenKeyUrl, yellowKeyUrl, blueKeyUrl, platformerTextureUrl,
   droneAUrl, droneABinUrl, droneTextureUrl, droneImage1Url, droneImage2Url,
   droneImage1PngUrl, droneImage2PngUrl, droneTexturePngUrl,
+  horseUrl, horseBinUrl,
 } from '../assets/assetSource.js';
 import { DRONE_A_MODEL } from './droneConstants.js';
+import { HORSE_MODEL } from './horseConstants.js';
 export { DRONE_A_MODEL } from './droneConstants.js';
+export { HORSE_MODEL } from './horseConstants.js';
 import {
   stripAndBakeCollisionMeshes,
   visualBoundsInRootSpace,
@@ -109,6 +113,12 @@ export class ModelLoader {
     } catch (err) {
       this.lastError ??= err;
       console.warn('[models] Could not load droneA.gltf:', err);
+    }
+    try {
+      await this._loadHorse();
+    } catch (err) {
+      this.lastError ??= err;
+      console.warn('[models] Could not load horse.gltf:', err);
     }
     if (this._models.size === 0 && errors.length) {
       throw errors[0];
@@ -285,6 +295,25 @@ export class ModelLoader {
     console.info('[models] DroneA loaded.');
   }
 
+  async _loadHorse() {
+    const manager = new THREE.LoadingManager();
+    manager.setURLModifier(url => {
+      const normalized = decodeURIComponent(url).replaceAll('\\', '/');
+      if (normalized === 'horse.bin' || normalized.endsWith('/horse.bin')) return horseBinUrl;
+      return url;
+    });
+    const loader = this.createGLTFLoader(manager);
+    const gltf = await loader.loadAsync(horseUrl);
+    this._models.set(HORSE_MODEL, {
+      template: gltf.scene,
+      animations: gltf.animations || [],
+      colliderParts: [],
+      materialStyle: 'shared',
+      shadowCasterNames: [],
+    });
+    console.info('[models] Horse loaded with', gltf.animations?.length ?? 0, 'animation clips.');
+  }
+
   /**
    * Make a new copy of a preloaded model (unique materials, shared geometry).
    * @param {string} name
@@ -296,7 +325,7 @@ export class ModelLoader {
       throw new Error(`The 3D model "${name}" is not loaded yet.`);
     }
 
-    const root = entry.template.clone(true);
+    const root = entry.materialStyle === 'shared' ? cloneSkeleton(entry.template) : entry.template.clone(true);
     // GLTF cloning keeps material references shared inside the clone. Preserve
     // that sharing for DroneA so its model-authored material values stay intact,
     // but retain the existing preparation behavior for other model types.
@@ -311,7 +340,7 @@ export class ModelLoader {
       }
       child.castShadow = shadowCasterNames.includes(child.userData.name ?? child.name);
       // GLTFLoader sanitizes spaces in .name; userData.name retains the authored name.
-      if (!child.material) return;
+      if (!child.material || entry.materialStyle === 'shared') return;
       const prepare = (mat) => {
         if (!mat) return mat;
         if (!materialCopies) return this._prepareMaterial(mat, entry.materialStyle);
@@ -325,7 +354,7 @@ export class ModelLoader {
         : prepare(child.material);
     });
 
-    return { root, colliderParts: entry.colliderParts };
+    return { root, colliderParts: entry.colliderParts, animations: entry.animations || [] };
   }
 
   has(name) {

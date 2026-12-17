@@ -6,11 +6,25 @@ export const TORNADO_PHYSICS_CONFIG = Object.freeze({
   innerVortexRadius: 1.2,
   influenceHeight: 10,
   attractionForce: 48,
+  groundNPCSuctionMinimumFactor: 0.3,
+  groundNPCSuctionBoundaryFadeStart: 0.9,
+  groundNPCAttractionSpinScale: 0.2,
   circulationForce: 32,
   liftForce: 76,
   torque: 12,
   radialFalloffExponent: 2,
   circulationSeconds: Object.freeze({ min: 1.5, max: 3.5 }),
+  groundNPCOrbitRotations: Object.freeze({ min: 1, max: 2 }),
+  groundNPCMaxCirculationSeconds: 10,
+  groundNPCOrbitSpring: 14,
+  groundNPCOrbitDamping: 8,
+  groundNPCContainmentReleaseRevolutions: 0.25,
+  groundNPCContainmentReleaseSeconds: 0.4,
+  groundNPCReleaseCooldown: 0.75,
+  groundNPCClimbSpeed: 2.5,
+  groundNPCClimbAcceleration: 4,
+  groundNPCMaxClimbAcceleration: 8,
+  groundNPCSpinTorque: 1.25,
   ejectionImpulse: 13,
   ejectionUpwardShare: 0.38,
   recaptureCooldown: 2,
@@ -85,6 +99,9 @@ export const TORNADO_PHYSICS_CONFIG = Object.freeze({
 });
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+// Student-created unit cubes use Rapier's default 1 kg mass. Scaling the
+// unchanged primitive force by NPC mass preserves their acceleration.
+const GROUND_NPC_REFERENCE_MASS = 1;
 const smooth01 = (value) => {
   const t = clamp(value, 0, 1);
   return t * t * (3 - 2 * t);
@@ -131,7 +148,8 @@ function eligibleObject(engine, gameObject) {
   if (!registered || registered.body !== body || gameObject.mesh?._physicsId !== info.id) return null;
   const mass = Number(gameObject.mass);
   if (!Number.isFinite(mass) || mass <= 0) return null;
-  return { body, mass: Math.max(TORNADO_PHYSICS_CONFIG.minMass, mass), info };
+  const forceResponseScale = body._isGroundNPC ? mass / GROUND_NPC_REFERENCE_MASS : 1;
+  return { body, mass: Math.max(TORNADO_PHYSICS_CONFIG.minMass, mass), info, forceResponseScale };
 }
 
 function eligibleDrone(engine, droneEntry) {
@@ -205,8 +223,10 @@ export class TornadoPhysicsManager {
       visualRecord, effect, power: Math.max(0, Number(power) || 0), powerScale: clamp((Number(power) || 0) / 100, 0, 10),
       radius: physicalRadius, outerRadius, pickupRadius: this.config.pickupRadius * physicalRadius,
       innerRadius: this.config.innerVortexRadius * physicalRadius, height,
-      queryRadius: Math.max(outerRadius, height * 0.5) + physicalRadius * 0.35,
-      shape: RAPIER?.Ball ? new RAPIER.Ball(Math.max(outerRadius, height * 0.5) + physicalRadius * 0.35) : null,
+      queryRadius: Math.hypot(outerRadius, height * 0.5) + physicalRadius * 0.35,
+      shape: RAPIER?.Cylinder
+        ? new RAPIER.Cylinder(height * 0.5 + physicalRadius * 0.35, outerRadius + physicalRadius * 0.35)
+        : (RAPIER?.Ball ? new RAPIER.Ball(Math.hypot(outerRadius, height * 0.5) + physicalRadius * 0.35) : null),
       position: { x: 0, y: 0, z: 0 }, previousPosition: { x: 0, y: 0, z: 0 }, velocity: { x: 0, y: 0, z: 0 },
       lastPositionTime: null, candidates: new Set(), active: true, physicallyStopped: false,
       lastLifecycleState: null, lifecycle: { strength: 0, lift: 0, canCapture: false },
@@ -259,6 +279,13 @@ export class TornadoPhysicsManager {
       fields: this.lastDiagnostics.fields.map((field) => ({ ...field })),
       objects: this.lastDiagnostics.objects.slice(0, this.config.diagnosticsMaxObjects).map((object) => ({ ...object })),
     };
+  }
+
+  /** Applied acceleration from an existing generic Tornado interaction; Drone forces use their separate controller path. */
+  getGroundNPCForceAcceleration(gameObject) {
+    const interaction = this.interactions.get(gameObject);
+    if (!interaction || interaction.droneEntry) return 0;
+    return interaction.lastForceMagnitude / Math.max(interaction.lastMass, this.config.minMass);
   }
 
   update(dt) {
@@ -387,27 +414,55 @@ export class TornadoPhysicsManager {
       const dz = translation.z - owner.position.z;
       const horizontalDistance = Math.hypot(dx, dz);
       const height = translation.y - owner.position.y;
-      if (height < -owner.radius * 0.4 || height > owner.height * 1.15 || horizontalDistance > owner.outerRadius * 1.12) {
+      const retainedGroundNPC = body._isGroundNPC && interaction.stage === 'circulating';
+      if (!retainedGroundNPC
+        && (height < -owner.radius * 0.4 || height > owner.height * 1.15 || horizontalDistance > owner.outerRadius * 1.12)) {
         this._restoreCcd(interaction);
         this.interactions.delete(gameObject);
         continue;
       }
-      if (interaction.stage === 'circulating') interaction.circulationElapsed += step;
-      if (interaction.stage === 'circulating' && interaction.circulationElapsed >= interaction.circulationDuration) {
+      if (interaction.stage === 'circulating') {
+        interaction.circulationElapsed += step;
+        if (body._isGroundNPC) this._updateGroundNPCOrbitProgress(interaction, dx, dz);
+      }
+      const groundNPCOrbitReached = body._isGroundNPC
+        && interaction.stage === 'circulating'
+        && interaction.accumulatedOrbitAngle >= interaction.targetOrbitAngle;
+      const groundNPCRetentionExpired = body._isGroundNPC
+        && interaction.stage === 'circulating'
+        && interaction.circulationElapsed >= this.config.groundNPCMaxCirculationSeconds;
+      if (interaction.stage === 'circulating'
+        && (body._isGroundNPC
+          ? groundNPCOrbitReached || groundNPCRetentionExpired
+          : interaction.circulationElapsed >= interaction.circulationDuration)) {
         this._eject(interaction, eligible, dx, dz, horizontalDistance, step);
         if (counts) counts.ejectedObjects++;
         continue;
       }
 
-      const force = this._applyFieldForces(interaction, eligible, dx, dz, horizontalDistance, height, step);
+      const obstructionPosition = body._isGroundNPC
+        ? this._temporaryVector.set(translation.x, translation.y + (body._tornadoInteractionCenterY ?? 0.6), translation.z)
+        : translation;
+      const force = this._applyFieldForces(interaction, eligible, dx, dz, horizontalDistance, height, step,
+        { obstructionPosition, forceResponseScale: eligible.forceResponseScale ?? 1 });
       if (interaction.stage === 'attracting') {
         if (counts) counts.attractedObjects++;
         if (owner.lifecycle.canCapture && this._captureReached(interaction, body, translation, horizontalDistance, height)) {
           interaction.stage = 'circulating';
           interaction.circulationElapsed = 0;
-          interaction.circulationDuration = this.config.circulationSeconds.min
-            + interaction.randomDuration * (this.config.circulationSeconds.max - this.config.circulationSeconds.min);
+          const circulationWindow = this.config.circulationSeconds;
+          interaction.circulationDuration = circulationWindow.min
+            + interaction.randomDuration * (circulationWindow.max - circulationWindow.min);
           interaction.capturedAt = this.time;
+          if (body._isGroundNPC) {
+            const rotations = this.config.groundNPCOrbitRotations;
+            const targetRotations = rotations.min + interaction.randomDuration * (rotations.max - rotations.min);
+            interaction.targetOrbitAngle = Math.PI * 2 * targetRotations;
+            interaction.accumulatedOrbitAngle = 0;
+            interaction.completedOrbitRotations = 0;
+            interaction.orbitLastAngle = Math.atan2(dz, dx);
+            interaction.orbitLastFieldPosition = { x: owner.position.x, z: owner.position.z };
+          }
           if (counts) counts.capturedObjects++;
         }
       } else if (interaction.stage === 'circulating' && counts) counts.circulatingObjects++;
@@ -1163,6 +1218,34 @@ export class TornadoPhysicsManager {
     }
   }
 
+  _updateGroundNPCOrbitProgress(interaction, dx, dz) {
+    if (Math.hypot(dx, dz) < 0.25) return;
+    const field = interaction.owner;
+    const angle = Math.atan2(dz, dx);
+    const previousCenter = interaction.orbitLastFieldPosition;
+    const centerJump = previousCenter
+      ? Math.hypot(field.position.x - previousCenter.x, field.position.z - previousCenter.z)
+      : 0;
+    interaction.orbitLastFieldPosition = { x: field.position.x, z: field.position.z };
+    if (centerJump > field.radius * this.config.teleportDistanceFactor) {
+      interaction.orbitLastAngle = angle;
+      return;
+    }
+    if (!Number.isFinite(interaction.orbitLastAngle)) {
+      interaction.orbitLastAngle = angle;
+      return;
+    }
+    const difference = angle - interaction.orbitLastAngle;
+    const wrappedDelta = Math.atan2(Math.sin(difference), Math.cos(difference));
+    interaction.orbitLastAngle = angle;
+    if (Math.abs(wrappedDelta) < 0.015 || Math.abs(wrappedDelta) > 1.5) return;
+    const direction = field.effect.config.rotationDirection >= 0 ? 1 : -1;
+    if (wrappedDelta * direction > 0) {
+      interaction.accumulatedOrbitAngle += wrappedDelta * direction;
+      interaction.completedOrbitRotations = Math.floor(interaction.accumulatedOrbitAngle / (Math.PI * 2));
+    }
+  }
+
   releaseDrone(droneController) {
     for (const [droneEntry, interaction] of this.interactions) {
       if (droneEntry?.controller !== droneController) continue;
@@ -1244,7 +1327,8 @@ export class TornadoPhysicsManager {
     return alreadyAirborne || (nearGroundLifting && velocity.y >= this.config.captureVerticalSpeed);
   }
 
-  _applyFieldForces(interaction, eligible, dx, dz, distance, height, dt, { drone = false, applyPhysics = true } = {}) {
+  _applyFieldForces(interaction, eligible, dx, dz, distance, height, dt,
+    { drone = false, applyPhysics = true, obstructionPosition = null, forceResponseScale = 1 } = {}) {
     const field = interaction.owner;
     const body = eligible.body;
     const config = this.config;
@@ -1261,6 +1345,10 @@ export class TornadoPhysicsManager {
     const power = field.powerScale;
     const multipliers = drone ? config.droneForceMultipliers : NO_TORNADO_MULTIPLIERS;
     const strength = lifecycle.strength * heightWeight;
+    const groundNPCCirculating = !drone && body._isGroundNPC && interaction.stage === 'circulating';
+    const circulationStrength = groundNPCCirculating
+      ? lifecycle.strength * Math.max(heightWeight, 0.35)
+      : strength;
     const position = body.translation();
     const velocity = body.linvel();
     const radialVelocity = velocity.x * directionX + velocity.z * directionZ;
@@ -1287,7 +1375,15 @@ export class TornadoPhysicsManager {
       radialForce = (config.attractionForce * power * radialFalloff * (1 - innerBlend)
         + (field.innerRadius - distance) * config.radialSpring * innerBlend) * strength;
     } else {
-      radialForce = -config.attractionForce * power * radialFalloff * strength;
+      let suctionFalloff = radialFalloff;
+      if (!drone && body._isGroundNPC && interaction.stage === 'attracting') {
+        const normalizedDistance = distance / Math.max(field.outerRadius, 1e-3);
+        const fadeStart = clamp(config.groundNPCSuctionBoundaryFadeStart, 0, 0.999);
+        const boundaryFade = 1 - smooth01((normalizedDistance - fadeStart) / (1 - fadeStart));
+        suctionFalloff = Math.max(suctionFalloff,
+          config.groundNPCSuctionMinimumFactor * boundaryFade);
+      }
+      radialForce = -config.attractionForce * power * suctionFalloff * strength;
     }
     const requestedRadialForce = radialForce * multipliers.radialAttraction;
     if (drone && interaction.stage === 'attracting') {
@@ -1310,13 +1406,32 @@ export class TornadoPhysicsManager {
     } else {
       radialForce *= multipliers.radialAttraction;
     }
+    if (!drone && body._isGroundNPC && interaction.stage === 'circulating') {
+      const verticalRatio = clamp(height / Math.max(field.height, 1e-3), 0, 1);
+      const orbitRadius = field.innerRadius + field.radius * (0.55 + verticalRatio * 0.45);
+      const releaseWindow = Math.min(this.config.groundNPCContainmentReleaseSeconds,
+        interaction.circulationDuration * 0.5);
+      const remainingOrbit = Math.max(0, interaction.targetOrbitAngle - interaction.accumulatedOrbitAngle);
+      const revolutionReleaseProgress = 1 - smooth01(remainingOrbit
+        / Math.max(this.config.groundNPCContainmentReleaseRevolutions * Math.PI * 2, 1e-3));
+      const fallbackReleaseProgress = releaseWindow > 0
+        ? smooth01((interaction.circulationElapsed
+          - (this.config.groundNPCMaxCirculationSeconds - releaseWindow)) / releaseWindow)
+        : 1;
+      const releaseProgress = Math.max(revolutionReleaseProgress, fallbackReleaseProgress);
+      const containment = 1 - releaseProgress;
+      const correction = (orbitRadius - distance) * this.config.groundNPCOrbitSpring
+        - radialVelocity * this.config.groundNPCOrbitDamping;
+      const radialLimit = config.attractionForce * power * 0.55;
+      radialForce = clamp(correction * power * circulationStrength * containment, -radialLimit, radialLimit);
+    }
     const droneCirculationWeight = drone
       ? (interaction.stage === 'circulating'
         ? config.dronePickupTangentialWeight + (1 - config.dronePickupTangentialWeight) * smooth01(interaction.circulationBlend || 0)
         : config.dronePickupTangentialWeight)
       : 1;
     let circulationForce = config.circulationForce * power * radialFalloff
-      * (0.18 + pickupWeight * 0.82) * strength * droneCirculationWeight;
+      * (0.18 + pickupWeight * 0.82) * circulationStrength * droneCirculationWeight;
     if (interaction.stage === 'circulating') {
       const nominalSpeed = drone
         ? config.droneTargetCirculationSpeed * Math.sqrt(Math.max(power, 0.01))
@@ -1327,7 +1442,8 @@ export class TornadoPhysicsManager {
         ? Math.min(nominalSpeed, Math.sqrt(Math.max(0, availableRadialAcceleration * targetOrbitRadius)))
         : nominalSpeed;
       interaction.targetTangentialSpeed = desiredSpeed;
-      circulationForce = clamp((desiredSpeed - tangentVelocity) * 4.5, -config.circulationForce * power, config.circulationForce * power) * strength;
+      circulationForce = clamp((desiredSpeed - tangentVelocity) * 4.5, -config.circulationForce * power, config.circulationForce * power)
+        * circulationStrength;
     }
     circulationForce *= multipliers.tangentialCirculation;
     const droneLiftWeight = drone && distance <= dronePickupRadius
@@ -1362,9 +1478,24 @@ export class TornadoPhysicsManager {
       interaction.targetClimbSpeed = targetClimbSpeed;
       interaction.upperHeightSlowdownActive = upperProgress > 0;
     }
-    let forceX = directionX * radialForce + tangentX * circulationForce;
-    let forceY = liftForce;
-    let forceZ = directionZ * radialForce + tangentZ * circulationForce;
+    if (!drone && body._isGroundNPC && interaction.stage === 'circulating') {
+      const heightRatio = clamp(height / Math.max(field.height, 1e-3), 0, 1);
+      const upperProgress = smooth01((heightRatio - 0.55) / 0.35);
+      const targetClimbSpeed = config.groundNPCClimbSpeed * Math.sqrt(Math.max(power, 0.01))
+        * (1 - upperProgress);
+      const climbAcceleration = clamp(
+        (targetClimbSpeed - velocity.y) * config.groundNPCClimbAcceleration,
+        -9.81,
+        config.groundNPCMaxClimbAcceleration * Math.sqrt(Math.max(power, 0.01)) * (1 - upperProgress),
+      );
+      // Expressed per reference kilogram; forceResponseScale below preserves
+      // this acceleration for heavier ground NPCs without altering their mass.
+      liftForce = Math.max(liftForce, 9.81 + climbAcceleration);
+      interaction.targetClimbSpeed = targetClimbSpeed;
+    }
+    let forceX = (directionX * radialForce + tangentX * circulationForce) * forceResponseScale;
+    let forceY = liftForce * forceResponseScale;
+    let forceZ = (directionZ * radialForce + tangentZ * circulationForce) * forceResponseScale;
     let appliedRadialForce = radialForce;
     let appliedTangentialForce = circulationForce;
 
@@ -1374,7 +1505,7 @@ export class TornadoPhysicsManager {
       forceZ += clamp((field.velocity.z - velocity.z) * eligible.mass * 0.08 * vortexVelocityShare, -8, 8);
     }
 
-    let obstructed = this._isObstructed(interaction, body, position, distance, dt);
+    let obstructed = this._isObstructed(interaction, body, obstructionPosition ?? position, distance, dt);
     if (obstructed) {
       interaction.obstructedElapsed += dt;
       const horizontalFactor = 0.12;
@@ -1387,8 +1518,7 @@ export class TornadoPhysicsManager {
         if (drone) {
           interaction.lastReleaseReason = 'obstruction release';
           this._releaseDroneInteraction(interaction.object, interaction);
-        }
-        else this.interactions.delete(interaction.object);
+        } else if (!body._isGroundNPC) this.interactions.delete(interaction.object);
         return { linearMagnitude: 0, torqueMagnitude: 0 };
       }
     } else {
@@ -1402,7 +1532,9 @@ export class TornadoPhysicsManager {
     const accelerationLimit = drone ? config.droneMaxAcceleration : config.maxLinearAcceleration;
     const absoluteForceLimit = drone
       ? eligible.mass * accelerationLimit
-      : Math.min(config.maxLinearForce, eligible.mass * accelerationLimit);
+      : (body._isGroundNPC
+        ? eligible.mass * accelerationLimit
+        : Math.min(config.maxLinearForce, eligible.mass * accelerationLimit));
     const accelerationCapped = forceMagnitude > absoluteForceLimit;
     if (drone && interaction.stage === 'attracting') {
       // Pickup lift gets first claim on the acceleration budget; horizontal force uses the remainder.
@@ -1435,9 +1567,17 @@ export class TornadoPhysicsManager {
     }
 
     const torqueScale = (interaction.stage === 'circulating' ? 1 : 0.42 + pickupWeight * 0.58)
-      * power * lifecycle.strength * heightWeight * multipliers.torque;
+      * power * lifecycle.strength * heightWeight * multipliers.torque
+      * (drone ? 1 : forceResponseScale);
     const torqueX = config.torque * torqueScale * (0.35 + interaction.randomX * config.torqueVariation);
-    const torqueY = config.torque * torqueScale * (0.18 + interaction.randomY * config.torqueVariation);
+    let torqueY = config.torque * torqueScale * (0.18 + interaction.randomY * config.torqueVariation);
+    if (!drone && body._isGroundNPC && interaction.stage === 'attracting') {
+      torqueY *= config.groundNPCAttractionSpinScale;
+    }
+    if (!drone && body._isGroundNPC && interaction.stage === 'circulating') {
+      torqueY += config.torque * power * lifecycle.strength * config.groundNPCSpinTorque
+        * rotation * forceResponseScale;
+    }
     const torqueZ = config.torque * torqueScale * (0.35 + interaction.randomZ * config.torqueVariation);
     const torqueMagnitude = magnitude3(torqueX, torqueY, torqueZ);
     if (applyPhysics) this._applyBoundedTorque(body, torqueX, torqueY, torqueZ, dt, drone ? {
@@ -1541,7 +1681,9 @@ export class TornadoPhysicsManager {
     const verticalShare = this.config.ejectionUpwardShare + interaction.randomY * 0.12;
     const drone = Boolean(eligible.droneEntry);
     const droneMultipliers = this.config.droneForceMultipliers;
-    const ejectionScale = drone ? droneMultipliers.ejection : 1;
+    const ejectionScale = drone
+      ? droneMultipliers.ejection
+      : (body._isGroundNPC ? (eligible.forceResponseScale ?? 1) : 1);
     let impulseX = this.config.ejectionImpulse * field.powerScale * ejectionScale * (radialX * radialShare + tangentX * tangentialShare)
       + field.velocity.x * this.config.movingVortexVelocityShare * eligible.mass;
     let impulseY = this.config.ejectionImpulse * field.powerScale * ejectionScale * verticalShare
@@ -1582,7 +1724,8 @@ export class TornadoPhysicsManager {
     interaction.stage = 'cooldown';
     interaction.owner = null;
     interaction.ejectedAt = this.time;
-    interaction.cooldownUntil = this.time + this.config.recaptureCooldown;
+    interaction.cooldownUntil = this.time + (body._isGroundNPC
+      ? this.config.groundNPCReleaseCooldown : this.config.recaptureCooldown);
     interaction.lastForceMagnitude = 0;
     interaction.lastTorqueMagnitude = torqueImpulse;
     interaction.lastMass = eligible.mass;

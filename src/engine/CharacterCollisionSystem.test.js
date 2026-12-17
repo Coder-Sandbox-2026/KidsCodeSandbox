@@ -110,6 +110,35 @@ test('avoidance respects vertical clearance and does not move a zero-speed chara
   assert.equal(stopped.avoidance, false);
 });
 
+test('committed drop movement preserves peer avoidance beyond the NavMesh edge', async t => {
+  const physics = await makePhysics();
+  const drone = character(physics, 'dropper', { x: 0, y: 0.45, z: 0 });
+  character(physics, 'peer', { x: 0.8, y: 0.45, z: 0 }, { priority: 100 });
+  physics.world.step();
+  t.after(() => { physics.characterCollisionSystem.clear(); physics.world.free(); physics._eventQueue.free(); });
+  const navigation = { isPositionNavigable() { return false; } };
+  const navigationPosition = () => new THREE.Vector3(1, 0, 0);
+
+  physics.characterCollisionSystem.beginFrame();
+  const normal = physics.characterCollisionSystem.resolveMovement(
+    drone.registration, { x: 0.02, y: 0, z: 0 }, drone.controller,
+    { dt: 1 / 60, avoidance: true, navigationManager: navigation, navigationPosition },
+  );
+  assert.equal(normal.blockage, 'avoidance would leave NavMesh',
+    'ordinary movement still rejects a sidestep beyond the navigation boundary');
+
+  physics.characterCollisionSystem.beginFrame();
+  const drop = physics.characterCollisionSystem.resolveMovement(
+    drone.registration, { x: 0.02, y: 0, z: 0 }, drone.controller,
+    { dt: 1 / 60, avoidance: true, navigationManager: navigation, navigationPosition,
+      allowNavMeshDeparture: true },
+  );
+  assert.equal(drop.avoidance, true, 'peer avoidance remains active during the committed departure');
+  assert.notEqual(drop.blockage, 'avoidance would leave NavMesh',
+    'the intentional drop may cross the NavMesh boundary');
+  assert.ok(Math.abs(drop.movement.z) > 0, 'the peer sidestep is preserved');
+});
+
 test('registration cleanup and opt-in diagnostics report movement state', async t => {
   const physics = await makePhysics();
   const player = character(physics, 'player', { x: 0, y: 0.45, z: 0 }, { priority: 100 });

@@ -1,8 +1,12 @@
 import * as THREE from 'three';
+import { PatrolIdleScheduler } from './PatrolIdleScheduler.js';
 import { DroneA } from './DroneA.js';
 import { PlayerDetection, DRONE_DETECTION_STATES } from './PlayerDetection.js';
+import { DroneHeadTracking, DRONE_HEAD_TRACKING_CONFIG } from './DroneHeadTracking.js';
+import { WORLD_COLLISION_GROUPS } from './CollisionGroups.js';
 
 export { DRONE_DETECTION_STATES } from './PlayerDetection.js';
+export { DRONE_HEAD_TRACKING_CONFIG } from './DroneHeadTracking.js';
 
 export const DRONE_STATES = Object.freeze({
   IDLE: 'IDLE',
@@ -41,6 +45,7 @@ export const DRONE_CONFIG = Object.freeze({
   maxStepHeight: 0.25,
   maxGroundSlopeDegrees: 50,
   groundFollowSpeed: 4.0,
+  groundPredictionLead: 0.25,
   gravity: 9.81,
   airMovementMultiplier: 1.0,
   landingBobAmplitude: 0.12,
@@ -338,6 +343,7 @@ export class DroneController {
     physics = engine?.physics ?? null,
     studentCreated = false,
     studentBehavior = null,
+    headTrackingConfig = DRONE_HEAD_TRACKING_CONFIG,
   } = {}) {
     this.root = root;
     const inferredDroneId = String(prefix ?? '').match(/^PATH_(DroneA\d*)_$/i)?.[1];
@@ -360,6 +366,10 @@ export class DroneController {
     this.studentWaypointRouteFailureReason = null;
     this.studentWaypointRouteCompleted = false;
     this.studentWaypointSavedProgress = null;
+    this.studentWaypointIdle = new PatrolIdleScheduler(0);
+    this.studentWaypointScanRemaining = 0;
+    this.studentWaypointScanTarget = null;
+    this.studentWaypointScanGap = 2 + Math.random() * 3;
     this.studentPendingWanderOriginReset = false;
     this.studentWanderOrigin = null;
     this.studentWanderOriginInitialized = false;
@@ -503,6 +513,8 @@ export class DroneController {
       ?? physics?.characterCollisionSystem ?? null;
     this.characterRegistration = null;
     this.visual = new DroneA(root);
+    this.headTracking = new DroneHeadTracking(root, headTrackingConfig);
+    this._headTargetPosition = new THREE.Vector3();
     this.droneAudio = engine?.audio?.attachDroneAudio?.(root, {
       ...this.config,
       isInjured: () => this._isInjuredState(),
@@ -914,6 +926,63 @@ export class DroneController {
 
   _log(level, message, ...args) {
     console[level]?.(`[DroneController][${this.droneId}] ${message}`, ...args);
+  }
+
+  _updateHeadTracking(dt) {
+    if (!this.headTracking?.enabled) return;
+    const detection = this.detection;
+    const detected = detection?.detectionState === DRONE_DETECTION_STATES.DETECTED;
+    const activelyTracking = this.studentCreated ? this.studentTargetVisible : detected;
+    let targetPosition = null;
+    if (activelyTracking) {
+      const player = this.engine?.findPlayer?.() ?? this.engine?.player;
+      const minimumVisibleRatio = Math.max(0, Number(detection?.config?.detectionMinimumVisibleRatio) || 0.4);
+      const visibleNow = this.studentCreated
+        ? this.studentTargetVisible
+        : (Number(detection?.visibleRatio) >= minimumVisibleRatio);
+      if (visibleNow) {
+        targetPosition = detection?.getTargetAimPosition?.(player, this._headTargetPosition) ?? null;
+      } else if (detection?.lastKnownPlayerPosition) {
+        // During detection hysteresis, retain only the detector's last known
+        // position. Never use the hidden player's live position for DroneA.
+        targetPosition = detection.lastKnownPlayerPosition;
+      }
+    }
+    const patrolResting = this.studentCreated && this.studentConfiguredMovementMode === 'WAYPOINT'
+      && this.studentMode !== 'CHASE' && this.studentMode !== 'SEARCH'
+      && this.studentWaypointIdle.active && !this._isInjuredState() && !activelyTracking;
+    if (patrolResting) {
+      if (this.studentWaypointScanRemaining > 0) {
+        this.studentWaypointScanRemaining = Math.max(0, this.studentWaypointScanRemaining - dt);
+        if (this.studentWaypointScanRemaining === 0) {
+          this.studentWaypointScanTarget = null;
+          this.studentWaypointScanGap = 4 + Math.random() * 4;
+        } else targetPosition = this.studentWaypointScanTarget;
+      } else {
+        this.studentWaypointScanGap -= dt;
+        if (this.studentWaypointScanGap <= 0) {
+          this.root.getWorldPosition(this._worldPosition);
+          const angle = (Math.random() - 0.5) * 1.1;
+          this.studentWaypointScanTarget = new THREE.Vector3(
+            this._worldPosition.x + Math.sin(angle) * 4,
+            this._worldPosition.y + (Math.random() - 0.5) * 0.25,
+            this._worldPosition.z + Math.cos(angle) * 4,
+          );
+          this.studentWaypointScanRemaining = 1.4 + Math.random() * 1.2;
+          targetPosition = this.studentWaypointScanTarget;
+        }
+      }
+    } else {
+      this.studentWaypointScanRemaining = 0;
+      this.studentWaypointScanTarget = null;
+      this.studentWaypointScanGap = 4 + Math.random() * 4;
+    }
+    const suspended = this._isInjuredState();
+    this.headTracking.update(dt, targetPosition,
+      (activelyTracking || patrolResting) && Boolean(targetPosition), suspended);
+    if (this.headTracking.config.debug) {
+      this.headTrackingDiagnostics = this.headTracking.getDiagnostics();
+    }
   }
 
   _setRootWorldPosition(position) {
@@ -1391,6 +1460,23 @@ export class DroneController {
     if (maxToi <= 1e-7) return null;
 
     this._groundCastStart.set(x, feetY + up + radius, z);
+    const maxSlopeNormalY = Math.cos(
+      THREE.MathUtils.degToRad(Math.max(0, Number(this.config.maxGroundSlopeDegrees) || 50)),
+    );
+    const makeSupport = (collider, normal, surfaceY, distance) => {
+      if (!collider || !normal || normal.y < maxSlopeNormalY || !Number.isFinite(surfaceY)
+        || surfaceY > feetY + up + 1e-4 || surfaceY < feetY - down - 1e-4) return null;
+      return {
+        elevation: surfaceY,
+        x,
+        z,
+        normal: new THREE.Vector3(normal.x, normal.y, normal.z).normalize(),
+        collider,
+        colliderHandle: collider.handle,
+        bodyHandle: collider.parent?.()?.handle,
+        distance,
+      };
+    };
     const hit = this.physics.world.castShape(
       this._groundCastStart,
       this._groundCastRotation,
@@ -1400,31 +1486,40 @@ export class DroneController {
       maxToi,
       true,
       this.physics.RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
-      undefined,
+      WORLD_COLLISION_GROUPS,
       undefined,
       undefined,
       collider => this._groundQueryFilter(collider),
     );
-    if (!hit?.collider || !hit.normal1 || hit.normal1.y < Math.cos(
-      THREE.MathUtils.degToRad(Math.max(0, Number(this.config.maxGroundSlopeDegrees) || 50)),
-    )) return null;
+    const shapeSupport = hit?.collider && hit.normal1
+      ? makeSupport(hit.collider, hit.normal1, this._groundCastStart.y - hit.time_of_impact - radius,
+        hit.time_of_impact)
+      : null;
+    if (shapeSupport) {
+      this._groundSupport = shapeSupport;
+      return shapeSupport;
+    }
 
-    const surfaceY = this._groundCastStart.y - hit.time_of_impact - radius;
-    if (!Number.isFinite(surfaceY)
-      || surfaceY > feetY + up + 1e-4
-      || surfaceY < feetY - down - 1e-4) return null;
-
-    this._groundSupport = {
-      elevation: surfaceY,
-      x,
-      z,
-      normal: new THREE.Vector3(hit.normal1.x, hit.normal1.y, hit.normal1.z).normalize(),
-      collider: hit.collider,
-      colliderHandle: hit.collider.handle,
-      bodyHandle: hit.collider.parent?.()?.handle,
-      distance: hit.time_of_impact,
-    };
-    return this._groundSupport;
+    // A sphere cast can meet a stair riser or its rounded edge before the
+    // horizontal tread beneath the Drone. A vertical ray checks the actual
+    // support column and avoids treating that side face as lost ground.
+    const rayOrigin = { x, y: feetY + up, z };
+    const rayHit = this.physics.world.castRayAndGetNormal?.(
+      new this.physics.RAPIER.Ray(rayOrigin, { x: 0, y: -1, z: 0 }),
+      maxToi,
+      true,
+      this.physics.RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
+      WORLD_COLLISION_GROUPS,
+      undefined,
+      undefined,
+      collider => this._groundQueryFilter(collider),
+    );
+    const raySupport = rayHit
+      ? makeSupport(rayHit.collider, rayHit.normal, rayOrigin.y - rayHit.timeOfImpact, rayHit.timeOfImpact)
+      : null;
+    if (!raySupport) return null;
+    this._groundSupport = raySupport;
+    return raySupport;
   }
 
   _resolvePlayerNavigationSurface(player, playerPosition) {
@@ -1546,6 +1641,11 @@ export class DroneController {
       currentNav?.height ?? currentGround);
     if (!currentNav || !aheadNav) return null;
     const navRise = aheadNav.height - currentNav.height;
+    const predictionLead = THREE.MathUtils.clamp(Number(this.config.groundPredictionLead) || 0, 0, 1);
+    const anticipatedHeight = THREE.MathUtils.lerp(currentNav.height, aheadNav.height, predictionLead);
+    const maximumSampledRise = Math.tan(THREE.MathUtils.degToRad(
+      Math.max(0, Number(this.config.maxGroundSlopeDegrees) || 50),
+    )) * sampleDistance + transitionLimit + 0.05;
     const diagnostics = this.studentMovementDiagnostics;
     if (this.studentCreated && diagnostics) {
       diagnostics.currentNavMeshElevation = currentNav.height;
@@ -1556,22 +1656,27 @@ export class DroneController {
     const navStart = new THREE.Vector3(currentX, currentNav.height, currentZ);
     const navEnd = new THREE.Vector3(aheadX, aheadNav.height, aheadZ);
     if (!this.navigationManager.isRouteNavigable?.([navStart, navEnd], 8)) return null;
-    if (navRise < -1e-4 && navRise >= -transitionLimit - 0.05) {
+    if (Math.abs(navRise) > maximumSampledRise) return null;
+    if (navRise < -1e-4) {
       const lowerSupport = this._queryGround(aheadX, aheadZ, currentGround,
-        transitionLimit + 0.05, Math.max(Number(this.config.groundSnapDistance) || 0.15, 0.1));
+        Math.max(Number(this.config.groundSnapDistance) || 0.15, Math.abs(navRise) + 0.1),
+        Math.max(Number(this.config.groundSnapDistance) || 0.15, 0.1));
       if (lowerSupport && lowerSupport.elevation < currentGround - 1e-4
         && Math.abs(lowerSupport.elevation - aheadNav.height) <= transitionLimit + 0.1
         && this.studentCreated && diagnostics) {
         diagnostics.upcomingPhysicalGroundHeight = lowerSupport.elevation;
         diagnostics.descending = true;
       }
-      if (lowerSupport && lowerSupport.elevation < currentGround - 1e-4
+      if (lowerSupport
         && Math.abs(lowerSupport.elevation - aheadNav.height) <= transitionLimit + 0.1) {
-        this._supportedStairDescent = true;
+        this._supportedStairDescent = lowerSupport.elevation < currentGround - 1e-4;
+        // The physical tread heights are discrete; the validated NavMesh
+        // surface between them supplies a continuous hover target.
+        return { ...lowerSupport, elevation: anticipatedHeight, terrainDirection: 'DOWN' };
       }
       return null;
     }
-    if (navRise <= 1e-4 || navRise > transitionLimit + 0.05) return null;
+    if (navRise <= 1e-4) return null;
 
     const predictiveRise = Math.max(transitionLimit + 0.05,
       Math.max(0, aheadNav.height - currentGround) + transitionLimit + 0.1);
@@ -1586,7 +1691,19 @@ export class DroneController {
       diagnostics.ascending = predicted.elevation > currentGround + 1e-4
         || this.virtualFeetWorld.y < predicted.elevation - 0.05;
     }
-    return predicted;
+    // Use the validated continuous NavMesh elevation as the hover target while
+    // retaining the physical sample as proof that solid terrain supports it.
+    return { ...predicted, elevation: anticipatedHeight, terrainDirection: 'UP' };
+  }
+
+  _isSmallNavigableGroundTransition(support, targetX, targetZ, currentFeetY) {
+    if (this._isInjuredState() || this._tornadoFlightVelocity.lengthSq() > 1e-8) return false;
+    if (!support || currentFeetY - support.elevation > Math.max(0, Number(this.config.maxStepHeight) || 0.25) + 0.1) {
+      return false;
+    }
+    const surface = this.navigationManager?.getSurfaceHeightAtXZ?.(targetX, targetZ, support.elevation);
+    return Boolean(surface && Math.abs(surface.height - support.elevation)
+      <= Math.max(0, Number(this.config.maxStepHeight) || 0.25) + 0.1);
   }
 
   _updateVertical(dt, targetX, targetZ, referenceY, predictedSupport = null) {
@@ -1605,7 +1722,10 @@ export class DroneController {
       this.verticalVelocity = 0;
       this.groundElevation = currentFeetY;
     } else if (this.verticalState === DRONE_VERTICAL_STATES.FALLING) {
-      if (predictedSupport && predictedSupport.elevation > currentFeetY + 1e-4) {
+      const predictedStep = predictedSupport
+        && Math.abs(predictedSupport.elevation - currentFeetY) <= maxStepHeight + 0.1;
+      if (predictedStep && (predictedSupport.elevation > currentFeetY + 1e-4
+        || predictedSupport.terrainDirection === 'DOWN')) {
         support = predictedSupport;
         feetY = THREE.MathUtils.lerp(currentFeetY, support.elevation,
           1 - Math.exp(-Math.max(0, Number(this.config.groundFollowSpeed) || 4) * safeDt));
@@ -1636,9 +1756,21 @@ export class DroneController {
         }
       }
       if (support && this.verticalVelocity <= 0) {
-        if (this.verticalState === DRONE_VERTICAL_STATES.GROUNDED && this.groundSupported) {
+        const boundedStairDescent = (this._supportedStairDescent
+          && currentFeetY - support.elevation <= maxStepHeight + 0.1)
+          || this._isSmallNavigableGroundTransition(support, targetX, targetZ, currentFeetY);
+        if ((this.verticalState === DRONE_VERTICAL_STATES.GROUNDED && this.groundSupported)
+          || boundedStairDescent) {
           // The bounded stair-recovery case above already set a smoothed feet
-          // target; do not turn it into a landing snap.
+          // target. Keep a verified one-step descent from becoming a falling
+          // and landing snap as the Drone reaches the lower tread.
+          feetY = THREE.MathUtils.lerp(currentFeetY, support.elevation,
+            1 - Math.exp(-Math.max(0, Number(this.config.groundFollowSpeed) || 4) * safeDt));
+          this.groundElevation = support.elevation;
+          this.groundNormal.copy(support.normal);
+          this.groundSupported = true;
+          this.verticalState = DRONE_VERTICAL_STATES.GROUNDED;
+          this.verticalVelocity = 0;
         } else {
         this._verticalLandedThisFrame = true;
         feetY = support.elevation;
@@ -1674,9 +1806,7 @@ export class DroneController {
         && directSupportQuery.elevation >= currentFeetY - maxStepHeight - 1e-4
         ? directSupportQuery : null;
       support = directSupport;
-      const followingSupport = predictedSupport
-        && (!directSupport || predictedSupport.elevation > directSupport.elevation)
-        ? predictedSupport : directSupport;
+      const followingSupport = predictedSupport ?? directSupport;
       if (!followingSupport) {
         this.verticalState = DRONE_VERTICAL_STATES.FALLING;
         this.verticalVelocity = 0;
@@ -1920,7 +2050,7 @@ export class DroneController {
     return constrained;
   }
 
-  _computeDroneMovement(delta, dt = 0, avoidance = false, trackVelocity = true) {
+  _computeDroneMovement(delta, dt = 0, avoidance = false, trackVelocity = true, allowNavMeshDeparture = false) {
     const system = this.characterCollisionSystem;
     if (system && this.characterRegistration) {
       return system.resolveMovement(this.characterRegistration, delta, this._droneCharacterController, {
@@ -1933,6 +2063,7 @@ export class DroneController {
           this.virtualFeetWorld.y,
           this.virtualFeetWorld.z + movement.z,
         ),
+        allowNavMeshDeparture,
       });
     }
 
@@ -1950,7 +2081,7 @@ export class DroneController {
     return { movement, adjusted: delta, contacts, avoidance: false, yielding: false, blockage: null };
   }
 
-  _resolveCollision(startRoot, desiredRoot, dt = 0) {
+  _resolveCollision(startRoot, desiredRoot, dt = 0, { allowNavMeshDeparture = false } = {}) {
     const delta = desiredRoot.clone().sub(startRoot);
     if (!this.collisionInfo || !this._droneCharacterController) {
       return { position: desiredRoot, fraction: 1 };
@@ -1973,7 +2104,7 @@ export class DroneController {
       && (this.studentCreated
         ? this.studentCurrentSpeed > 0.02 && Boolean(this.studentActiveMovementTarget)
         : this.config.movementEnabled && this.moving && dt > 0);
-    const query = this._computeDroneMovement(delta, dt, autonomous);
+    const query = this._computeDroneMovement(delta, dt, autonomous, true, allowNavMeshDeparture);
     const accepted = new THREE.Vector3(
       query.movement.x,
       query.movement.y,
@@ -2630,9 +2761,9 @@ export class DroneController {
     return true;
   }
 
-  followStudentWaypoint(system) {
+  followStudentWaypoint(system, idleFrequency = 0) {
     if (!this.studentCreated) return false;
-    if (this.studentWaypointSystem === system && !system?.destroyed) return true;
+    this.studentWaypointIdle.setFrequency(idleFrequency);
     this.studentWaypointSystem = system;
     this.studentPendingWanderOriginReset = false;
     this.studentConfiguredMovementMode = 'WAYPOINT';
@@ -2647,6 +2778,8 @@ export class DroneController {
     this.studentWanderRoute = null;
     this.studentWanderDestination = null;
     this.studentWanderTurnTargetYaw = null;
+    this.studentWaypointScanRemaining = 0;
+    this.studentWaypointScanTarget = null;
     this.studentWanderActivity = 'IDLE';
     this.studentWanderActivityElapsed = 0;
     this.studentMode = this.studentMode === 'CHASE' ? 'CHASE' : 'IDLE';
@@ -2661,6 +2794,7 @@ export class DroneController {
       this.studentWaypointRoute = null;
       this.studentWaypointRouteTargetId = null;
       this.studentWaypointRevision = -1;
+      this.studentWaypointIdle.setFrequency(0);
     }
     this.studentPendingWanderOriginReset = resetOrigin;
     if (this.studentMode !== 'CHASE' && !resetOrigin && this.studentWanderOriginInitialized) {
@@ -2686,6 +2820,16 @@ export class DroneController {
       this.studentMovementSuppressedReason = 'physical force or recovery has priority';
       holdCurrentGroundPosition();
       return true;
+    }
+    const idleEligible = this.groundSupported
+      && this.verticalState !== DRONE_VERTICAL_STATES.FALLING
+      && this.verticalState !== DRONE_VERTICAL_STATES.LANDING;
+    if (this.studentWaypointIdle.active) {
+      if (this.studentWaypointIdle.update(dt, { eligible: idleEligible })) {
+        this.studentMovementSuppressedReason = 'intentional waypoint rest';
+        holdCurrentGroundPosition();
+        return true;
+      }
     }
     if (system.revision !== this.studentWaypointRevision) {
       this.studentWaypointRevision = system.revision;
@@ -2736,7 +2880,9 @@ export class DroneController {
         maxVerticalDistance: 2, maxHorizontalDistance: 0.75, limit: 1,
       });
       const start = nearby?.[0]?.position;
-      const foundRoute = start && this.navigationManager?.findPath?.(start, point.resolvedPosition, { allowDrops: true });
+      const foundRoute = start && (this.navigationManager?.findWaypointPath
+        ? this.navigationManager.findWaypointPath(start, point.resolvedPosition, { allowDrops: true })
+        : this.navigationManager?.findPath?.(start, point.resolvedPosition, { allowDrops: true }));
       const route = cloneNavigationRoute(foundRoute);
       this._refreshDropRouteDiagnostics(route);
       if (!route?.length || !this.navigationManager?.isRouteNavigable?.(route)) {
@@ -2797,6 +2943,10 @@ export class DroneController {
     this.studentActiveMovementTarget = target.clone();
     this.studentMovementSuppressedReason = 'waypoint route movement';
     this._faceDirection(direction, dt);
+    this.studentWaypointIdle.update(dt, {
+      moving: step > 0 && distance > 0.01,
+      eligible: idleEligible && !waypointDrop,
+    });
     return true;
   }
 
@@ -3179,7 +3329,8 @@ export class DroneController {
     return speed;
   }
 
-  _moveDuringDrop(targetX, targetZ, targetFeetY, dt, speed, { useGroundFollow = false } = {}) {
+  _moveDuringDrop(targetX, targetZ, targetFeetY, dt, speed,
+    { useGroundFollow = false, allowNavMeshDeparture = false } = {}) {
     const delta = new THREE.Vector3(targetX - this.virtualFeetWorld.x, 0,
       targetZ - this.virtualFeetWorld.z);
     const distance = delta.length();
@@ -3191,6 +3342,7 @@ export class DroneController {
     const before = this.root.getWorldPosition(new THREE.Vector3());
     const fraction = this._applyPosition(point, dt, {
       groundFollowOverride: useGroundFollow ? null : targetFeetY,
+      allowNavMeshDeparture,
     });
     const after = this.root.getWorldPosition(new THREE.Vector3());
     if (dt > 0) this.studentActualHorizontalVelocity.set((after.x - before.x) / dt, (after.z - before.z) / dt);
@@ -3293,7 +3445,7 @@ export class DroneController {
         link.departurePosition.z - this.virtualFeetWorld.z);
       const requiredClearance = Math.max(0, Number(this.navigationManager.dropLinkConfig?.departureClearance) || 0.1);
       const movement = this._moveDuringDrop(link.departurePosition.x, link.departurePosition.z,
-        state.upperElevation, safeDt, speed);
+        state.upperElevation, safeDt, speed, { allowNavMeshDeparture: true });
       diagnostics.colliderEdgeClearance = this._dropColliderEdgeClearance(state);
       if (diagnostics.colliderEdgeClearance >= requiredClearance) {
         const support = this._queryGround(link.landingPosition.x, link.landingPosition.z,
@@ -3342,7 +3494,7 @@ export class DroneController {
       const point = this.virtualFeetWorld.clone();
       point.x += (link.landingPosition.x - point.x) * horizontalScale;
       point.z += (link.landingPosition.z - point.z) * horizontalScale;
-      const fraction = this._applyPosition(point, safeDt);
+      const fraction = this._applyPosition(point, safeDt, { allowNavMeshDeparture: true });
       const afterRoot = this.root.getWorldPosition(new THREE.Vector3());
       if (fraction < 0.05 && Math.hypot(afterRoot.x - point.x, afterRoot.z - point.z) > 0.08
         && !this.groundSupported) {
@@ -3367,7 +3519,8 @@ export class DroneController {
         0.3, 0.2);
       const navSurface = this.navigationManager.getSurfaceHeightAtXZ?.(collider.x, collider.z,
         state.landingElevation);
-      const layerValid = navSurface && navSurface.surfaceType === 'ground'
+      const layerValid = navSurface
+        && navSurface.surfaceType === (state.link.destinationSurfaceType ?? 'ground')
         && Math.abs(navSurface.height - state.landingElevation) <= 0.35;
       if (state.phaseElapsed >= 0.22 && groundDistance <= 0.2 && support && layerValid
         && Math.abs(this.virtualFeetWorld.y - support.elevation) < 0.35) {
@@ -3560,9 +3713,16 @@ export class DroneController {
   _updateStudentBehavior(dt) {
     const behavior = this.studentBehavior ?? {};
     // Detection only costs raycasts while one of its existing responses is active.
-    this.config.playerDetectionEnabled = behavior.capture === true || behavior.chase === true;
+    this.config.playerDetectionEnabled = behavior.capture === true
+      || behavior.chase === true || behavior.attack === true;
     this.detection?.update(dt, this.collisionInfo?.collider);
     this._updateEyeAlertState();
+    if (behavior.attack === true && behavior.chase !== true && behavior.capture !== true) {
+      const minimumVisibleRatio = Math.max(0,
+        Number(this.config.detectionMinimumVisibleRatio) || 0.4);
+      this.studentTargetVisible = this.detection?.detectionState === DRONE_DETECTION_STATES.DETECTED
+        && Number(this.detection?.visibleRatio) >= minimumVisibleRatio;
+    }
     const position = this.root.getWorldPosition(this._worldPosition);
     const player = this.engine?.findPlayer?.() ?? this.engine?.player;
     const playerPosition = player?.position;
@@ -4048,6 +4208,7 @@ export class DroneController {
   _applyPosition(point, dt = 0, {
     reset = false,
     groundFollowOverride = null,
+    allowNavMeshDeparture = false,
   } = {}) {
     const controlledGround = Number.isFinite(groundFollowOverride);
     const groundTarget = controlledGround ? { x: point.x, z: point.z } : this._groundProbeTarget(point);
@@ -4123,7 +4284,8 @@ export class DroneController {
       this._desiredWorldPosition.x - startRoot.x - externalMovement.x,
       this._desiredWorldPosition.z - startRoot.z - externalMovement.y,
     );
-    let resolved = this._resolveCollision(this._worldPosition, this._desiredWorldPosition, dt);
+    let resolved = this._resolveCollision(this._worldPosition, this._desiredWorldPosition, dt,
+      { allowNavMeshDeparture });
     const requestedVertical = this._desiredWorldPosition.y - startRoot.y;
     const horizontalRequestedLength = Math.hypot(requestedHorizontal.x, requestedHorizontal.y);
     let waitingForClearance = false;
@@ -4132,7 +4294,7 @@ export class DroneController {
       const verticalTarget = this._desiredWorldPosition.clone();
       verticalTarget.x = startRoot.x;
       verticalTarget.z = startRoot.z;
-      const verticalResolved = this._resolveCollision(startRoot, verticalTarget, dt);
+      const verticalResolved = this._resolveCollision(startRoot, verticalTarget, dt, { allowNavMeshDeparture });
       if (verticalResolved.position.y > resolved.position.y + 1e-5) {
         resolved = {
           position: new THREE.Vector3(startRoot.x, verticalResolved.position.y, startRoot.z),
@@ -4191,6 +4353,7 @@ export class DroneController {
     if (this._verticalLandedThisFrame
       && this.navigationManager
       && this.config.navigationEnabled
+      && !this.studentDropTraversal
       && !this.navigationManager.isPositionNavigable?.(this.virtualFeetWorld)) {
       this._beginRecovery('post-landing outside NavMesh', true);
     }
@@ -4334,6 +4497,8 @@ export class DroneController {
     this._tornadoFlightVelocity.multiplyScalar(Math.exp(-this._tornadoFlightDamping * safeDt));
     if (!this.valid) return;
 
+    this._updateHeadTracking(safeDt);
+
     if (this._isInjuredState()) {
       this.characterCollisionSystem?.releaseApproachDestination?.(this.characterRegistration);
       if (this.studentCreated) this.config.groundDetectionEnabled = true;
@@ -4463,6 +4628,9 @@ export class DroneController {
     this.studentWaypointSystem = null;
     this.studentWaypointRoute = null;
     this.studentWaypointSavedProgress = null;
+    this.studentWaypointIdle.dispose();
+    this.studentWaypointScanTarget = null;
+    this.studentWaypointScanRemaining = 0;
     this.engine?.vfx?._tornadoPhysics?.releaseDrone?.(this);
     this.endCaughtSequence();
     this.engine?.audio?.detachDroneAudio?.(this.droneAudio);
@@ -4501,6 +4669,8 @@ export class DroneController {
     this.navigationManager = null;
     this.visual?.clear();
     this.visual = null;
+    this.headTracking?.dispose();
+    this.headTracking = null;
     this.path = null;
     this._pathHorizontalSamples = [];
     this._pathHorizontalLength = 0;

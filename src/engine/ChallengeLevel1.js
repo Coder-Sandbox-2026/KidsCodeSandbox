@@ -3,6 +3,7 @@ import { EnvironmentResources } from './EnvironmentResources.js';
 import { configureShadowParticipation } from './shadowParticipation.js';
 import { NavigationManager } from './NavigationManager.js';
 import { ProceduralNavMeshGenerator, PROCEDURAL_NAV_CLEARANCE } from './ProceduralNavMeshGenerator.js';
+import { GROUND_NPC_PROXY_COLLISION_GROUPS, GROUND_NPC_REPLACED_SURFACE_GROUPS } from './GroundNPCController.js';
 
 const SIZE = 140;
 const COLORS = {
@@ -174,11 +175,54 @@ export class ChallengeLevel1 {
     // Broad 0.25-high steps are below the player's existing autostep limit.
     // Each touches the next, giving a walkable route up to the 4-high grass top.
     const staircase = { steps: 16, width: 4, treadDepth: 1.25, rise: 0.25, centerX: 24, firstCenterZ: 3.375 };
+    this.stairStepBodies = [];
     for (let i = 0; i < staircase.steps; i++) {
       const height = (i + 1) * staircase.rise;
       this._box(staircase.width, height, staircase.treadDepth, staircase.centerX, height / 2,
         staircase.firstCenterZ - i * staircase.treadDepth, COLORS.teal);
+      const stairBody = this.physicsBodies[this.physicsBodies.length - 1];
+      this.stairStepBodies.push(stairBody);
+      for (let colliderIndex = 0; colliderIndex < stairBody.numColliders(); colliderIndex++) {
+        stairBody.collider(colliderIndex).setCollisionGroups(GROUND_NPC_REPLACED_SURFACE_GROUPS);
+      }
     }
+    const proxyMinZ = staircase.firstCenterZ - staircase.treadDepth / 2 - (staircase.steps - 1) * staircase.treadDepth;
+    const proxyMaxZ = staircase.firstCenterZ + staircase.treadDepth / 2;
+    const stairHeight = staircase.steps * staircase.rise;
+    const stairCenterZ = (proxyMinZ + proxyMaxZ) / 2;
+    const stairHalfLength = (proxyMaxZ - proxyMinZ) / 2;
+    const stairBody = this.physics.world.createRigidBody(this.physics.RAPIER.RigidBodyDesc.fixed()
+      .setTranslation(staircase.centerX, stairHeight / 2, stairCenterZ));
+    const rampVertices = new Float32Array([
+      -staircase.width / 2, -stairHeight / 2, stairHalfLength,
+       staircase.width / 2, -stairHeight / 2, stairHalfLength,
+      -staircase.width / 2, -stairHeight / 2, -stairHalfLength,
+       staircase.width / 2, -stairHeight / 2, -stairHalfLength,
+      -staircase.width / 2,  stairHeight / 2, -stairHalfLength,
+       staircase.width / 2,  stairHeight / 2, -stairHalfLength,
+    ]);
+    const rampCollider = this.physics.RAPIER.ColliderDesc.convexHull(rampVertices);
+    if (!rampCollider) throw new Error('Stage 1 stair ramp collider could not be constructed.');
+    rampCollider.setFriction(0.9).setCollisionGroups(GROUND_NPC_PROXY_COLLISION_GROUPS);
+    this.physics.world.createCollider(rampCollider, stairBody);
+    this.physicsBodies.push(stairBody);
+    this.stairProxyBody = stairBody;
+    this.stairProxyDimensions = { width: staircase.width, length: proxyMaxZ - proxyMinZ,
+      rise: stairHeight, run: proxyMaxZ - proxyMinZ, slopeAngle: Math.atan2(stairHeight, proxyMaxZ - proxyMinZ) };
+    this._stairProxyDebug = new THREE.LineSegments(new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0x00ffff }));
+    this._stairProxyDebug.name = 'Stage1GroundNPCStairProxyDebug';
+    this._stairProxyDebug.visible = false;
+    const debugEdges = [[0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3], [2, 4], [3, 5], [4, 5]];
+    const debugPositions = [];
+    for (const [a, b] of debugEdges) for (const index of [a, b]) {
+      debugPositions.push(rampVertices[index * 3] + staircase.centerX,
+        rampVertices[index * 3 + 1] + stairHeight / 2,
+        rampVertices[index * 3 + 2] + stairCenterZ);
+    }
+    this._stairProxyDebug.geometry.setAttribute('position', new THREE.Float32BufferAttribute(debugPositions, 3));
+    this.scene.add(this._stairProxyDebug);
+    this.meshes.push(this._stairProxyDebug);
 
     const platforms = [
       { x: -18, z: -14, width: 4, depth: 4, height: 0.5, centerY: 0.75, color: COLORS.teal },
@@ -318,6 +362,26 @@ export class ChallengeLevel1 {
       surfaceType: groundY > 0 ? 'elevated' : 'ground' });
   }
 
+  _buildProceduralNavMesh({ name = 'NavMesh', surfaces = [], connections = [], obstacles = this.navObstacles,
+    dropLinks = false, dropLinkOptions = {}, dropBlockers = [], verticalTolerance = 0.05 } = {}) {
+    const generated = new ProceduralNavMeshGenerator().generate({ name, surfaces, connections, obstacles,
+      dropLinks, dropLinkOptions, dropBlockers });
+    this.navigationRoot = generated.root;
+    this.navigationStats = generated.stats;
+    this.navigationClearances = generated.clearances;
+    this.scene.add(this.navigationRoot);
+    this.navigation = new NavigationManager(this.navigationRoot, { pointTolerance: 0.0005, verticalTolerance });
+    this.navigationStats.connectedComponentCount = this.navigation.getConnectedComponentCount();
+    return generated;
+  }
+
+  /** Development aid: show the NPC-only Stage 1 stair collision proxy. */
+  setStairProxyVisualization(enabled) {
+    if (!this._stairProxyDebug) return false;
+    this._stairProxyDebug.visible = Boolean(enabled);
+    return this._stairProxyDebug.visible;
+  }
+
   clear() {
     this.navigation?.clear();
     this.navigation = null;
@@ -332,9 +396,17 @@ export class ChallengeLevel1 {
       this.scene.remove(mesh);
       // Per-level instance buffers are private; geometry/materials stay cached.
       if (mesh.isInstancedMesh) mesh.dispose();
+      if (mesh === this._stairProxyDebug) {
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+      }
     }
     for (const body of this.physicsBodies) this.physics.world.removeRigidBody(body);
     this.meshes = [];
+    this._stairProxyDebug = null;
+    this.stairStepBodies = [];
+    this.stairProxyBody = null;
+    this.stairProxyDimensions = null;
     this.physicsBodies = [];
     this.cloudDescriptors = null;
     this.navObstacles = [];

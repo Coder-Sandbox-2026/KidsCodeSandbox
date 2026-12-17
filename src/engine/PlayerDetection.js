@@ -41,6 +41,7 @@ export class PlayerDetection {
     this._debugSampleGeometry = null;
     this._debugRayPositions = null;
     this._debugMarker = null;
+    this._originAttachment = null;
     this._debugLabel = null;
 
     this._eye = new THREE.Vector3();
@@ -53,6 +54,8 @@ export class PlayerDetection {
     this._sampleCenter = new THREE.Vector3();
     this._playerAxis = new THREE.Vector3(0, 1, 0);
     this._playerCenter = new THREE.Vector3();
+    this._targetAimPosition = new THREE.Vector3();
+    this._targetAimRotation = new THREE.Quaternion();
     this._samplePoints = Array.from({ length: SAMPLE_COUNT }, () => new THREE.Vector3());
     this._sampleInView = Array(SAMPLE_COUNT).fill(false);
     this._sampleVisible = Array(SAMPLE_COUNT).fill(false);
@@ -61,6 +64,10 @@ export class PlayerDetection {
     root?.traverse?.(object => {
       if (!this._debugMarker && authoredName(object).toLowerCase() === 'eye_dronea') {
         this._debugMarker = object;
+      }
+      if (!this._originAttachment && object.isBone
+        && authoredName(object).toLowerCase() === String(config?.detectionOriginBoneName ?? '').toLowerCase()) {
+        this._originAttachment = object;
       }
     });
   }
@@ -116,6 +123,10 @@ export class PlayerDetection {
       this._debugMarker.getWorldPosition(this._eye);
       return;
     }
+    if (this._originAttachment) {
+      this._originAttachment.getWorldPosition(this._eye);
+      return;
+    }
     const offset = Array.isArray(this.config.detectionEyeOffset)
       ? this.config.detectionEyeOffset : DEFAULT_EYE_OFFSET;
     this._eye.set(
@@ -147,7 +158,7 @@ export class PlayerDetection {
     const halfHeight = Math.max(0, finiteNumber(shape.halfHeight, 0));
     this._playerCenter.set(translation.x, translation.y, translation.z);
     this._playerAxis.set(0, 1, 0).applyQuaternion(
-      new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w),
+      this._targetAimRotation.set(rotation.x, rotation.y, rotation.z, rotation.w),
     ).normalize();
 
     const sideOffset = radius * 0.85;
@@ -163,6 +174,22 @@ export class PlayerDetection {
     this._samplePoints[4].copy(this._playerCenter)
       .addScaledVector(this._playerAxis, -(halfHeight * 0.65 + radius * 0.35));
     return true;
+  }
+
+  /** The same upper-torso point used by player visibility samples and Drone aim. */
+  getTargetAimPosition(player = this._findPlayer(), target = this._targetAimPosition) {
+    const collider = player?.collider;
+    if (collider?.shape && this._playerSamples(player)) {
+      return target.copy(this._playerCenter).addScaledVector(
+        this._playerAxis,
+        Math.max(0, finiteNumber(collider.shape.halfHeight, 0)) * 0.55
+          + Math.max(0, finiteNumber(collider.shape.radius, 0)) * 0.3,
+      );
+    }
+    const position = player?.position ?? player?.getPlayerPosition?.();
+    if (!position) return null;
+    if (Array.isArray(position)) return target.set(position[0], position[1], position[2]);
+    return target.copy(position);
   }
 
   _withinView(point, { range, horizontalFOV, verticalFOV } = {}) {

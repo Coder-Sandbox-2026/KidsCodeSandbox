@@ -3,6 +3,7 @@
  * without wiring one-off toolbar flags.
  */
 import { GRAPHICS_PROFILES, RENDER_RESOLUTION_OPTIONS } from './graphicsProfiles.js';
+import { MUSIC_TRACKS } from '../audio/musicTracks.js';
 
 export const CODE_COACH_LEVELS = ['off', 'basic', 'guided', 'high'];
 
@@ -12,9 +13,23 @@ export const SETTINGS_DEFAULTS = {
   graphicsProfile: 'medium',
   renderResolutionOverride: 'profile',
   showFps: 'off',
+  backgroundMusic: 'auto',
+  muteBackgroundMusic: 'off',
 };
 
 export const SETTINGS_SCHEMA = [
+  {
+    key: 'backgroundMusic', type: 'choice', label: 'Background Music',
+    summary: 'Choose a soundtrack or use the level default',
+    default: 'auto',
+    options: [{ value: 'auto', label: 'Automatic (level default)' },
+      ...Object.keys(MUSIC_TRACKS).sort().map(value => ({ value, label: value }))],
+  },
+  {
+    key: 'muteBackgroundMusic', type: 'choice', label: 'Mute Background Music',
+    summary: 'Mute music without muting sound effects', default: 'off',
+    options: [{ value: 'off', label: 'Off' }, { value: 'on', label: 'On' }],
+  },
   {
     key: 'codeCoach',
     type: 'choice',

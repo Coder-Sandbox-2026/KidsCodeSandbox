@@ -40,6 +40,32 @@ test('PLAYER_START facing uses its final inherited world orientation', () => {
   assert.ok(Math.abs(direction[2] - 1) < 1e-12);
 });
 
+test('Level 13 loads the existing GLB directly with its external resource URL mapping', async () => {
+  const { prepareChallengeLevel13 } = await import('./ChallengeLevel13.js?level13-glb-test');
+  const calls = [];
+  await prepareChallengeLevel13({
+    modelLoader: {
+      createGLTFLoader(manager) {
+        return {
+          async loadAsync(url) {
+            calls.push({ manager, url });
+            const scene = new THREE.Group();
+            const start = new THREE.Object3D();
+            start.name = 'PLAYER_START';
+            scene.add(start);
+            return { scene };
+          },
+        };
+      },
+    },
+  });
+
+  assert.equal(calls.length, 1, 'no missing GLTF request or fallback attempt is made');
+  assert.match(calls[0].url, /stage13\.glb(?:\?|$)/);
+  const resolvedPlatformerTexture = calls[0].manager.resolveURL('textures/platformer_texture3.ktx2');
+  assert.match(resolvedPlatformerTexture, /platformer_texture3\.ktx2/);
+});
+
 test('Red Key placeholder replacement does not skip adjacent COL_ geometry', () => {
   const root = new THREE.Group();
   const parent = new THREE.Group();

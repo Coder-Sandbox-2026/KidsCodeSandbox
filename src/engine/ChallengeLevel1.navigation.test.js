@@ -7,6 +7,117 @@ import { PhysicsManager } from './PhysicsManager.js';
 import { WaypointManager } from '../api/WaypointSystem.js';
 import { DroneController, STUDENT_DRONE_SEARCH_CONFIG } from './DroneController.js';
 
+test('Stage 1 waypoint routes use the stairs in both directions when a weighted drop is longer', async t => {
+  const physics = new PhysicsManager();
+  await physics.init();
+  const scene = new THREE.Scene();
+  const level = new ChallengeLevel1(scene, physics, new EnvironmentResources());
+  const waypointManager = new WaypointManager({ sceneManager: { scene }, physics, level,
+    player: { position: new THREE.Vector3(0, 1, 0) } });
+  t.after(() => { waypointManager.dispose(); level.clear(); physics.world?.free(); physics._eventQueue?.free(); });
+  level.build();
+  physics.step(1 / 60);
+  const cases = [];
+  for (const [reverse, loop] of [[false, false], [false, true], [true, false], [true, true]]) {
+    const system = waypointManager.createSystem();
+    system.loop = loop;
+    const a = [24.06, 4.95, -20.45], b = [24.05, 0.95, 11.44];
+    for (const [x, y, z] of reverse ? [b, a] : [a, b]) system.addPoint(x, y, z);
+    assert.ok(system.points.every(point => point.valid));
+    assert.equal(system.segments.length, loop ? 2 : 1);
+    assert.ok(system.segments.every(segment => segment.valid));
+    cases.push({ reverse, loop, segments: system.segments, system });
+  }
+  for (const entry of cases) {
+    for (const segment of entry.segments) {
+      assert.deepEqual(segment.route.selectedDropLinks, [],
+        `stairs should be preferred for ${entry.reverse ? 'reverse' : 'forward'} route, loop=${entry.loop}`);
+      assert.ok(segment.route.some(point => Math.abs(point.x - 24) < 0.1 && point.z > 2 && point.z < 5),
+        'the resolved route should pass through the staircase');
+      assert.ok(segment.visualRoute.every(point => Math.abs(point.x - 24) < 0.1),
+        'the displayed path should not stray sideways along the platform');
+    }
+  }
+  const [forwardNoLoop, forwardLoop, reverseNoLoop, reverseLoop] = cases;
+  const start = forwardNoLoop.system.points[0].resolvedPosition;
+  const end = forwardNoLoop.system.points[1].resolvedPosition;
+  const weightedDrop = level.navigation.findPath(start, end, { allowDrops: true });
+  const walkingRoute = level.navigation.findPath(start, end);
+  assert.equal(weightedDrop.selectedDropLinks.length, 1,
+    'the generic weighted search reproduces the tempting side drop');
+  assert.ok(walkingRoute.totalDistance < weightedDrop.totalDistance,
+    'the stairs are physically shorter for these endpoints');
+  assert.deepEqual(level.navigation.findWaypointPath(start, end).selectedDropLinks, [],
+    'waypoint path selection should prefer the shorter physical stair route');
+  const droneRoot = new THREE.Group();
+  droneRoot.position.copy(start);
+  droneRoot.position.y += 1.1;
+  scene.add(droneRoot);
+  scene.updateMatrixWorld(true);
+  const drone = new DroneController(droneRoot, {
+    studentCreated: true,
+    studentBehavior: { chase: false, capture: false, patrolSpeed: 2, range: 10 },
+    navigationManager: level.navigation,
+    engine: { physics, player: { position: new THREE.Vector3(100, 1, 100) } }, physics,
+    config: { navigationEnabled: false },
+  });
+  t.after(() => drone.clear());
+  drone.followStudentWaypoint(forwardNoLoop.system);
+  drone.studentWaypointIndex = 1;
+  drone.virtualFeetWorld.copy(start);
+  drone.groundSupported = true;
+  drone._applyPosition = () => {};
+  drone._faceDirection = () => {};
+  assert.equal(drone._updateStudentWaypoint(1 / 60, () => {}), true);
+  assert.deepEqual(drone.studentWaypointRoute.selectedDropLinks, [],
+    'actual Drone waypoint planning should choose the same stair route as the visualization');
+  assert.deepEqual(forwardLoop.segments[0].route.map(point => point.toArray()),
+    forwardNoLoop.segments[0].route.map(point => point.toArray()));
+  assert.deepEqual(reverseLoop.segments[0].route.map(point => point.toArray()),
+    reverseNoLoop.segments[0].route.map(point => point.toArray()));
+  const flat = waypointManager.createSystem();
+  flat.addPoint(0, 0.95, 0);
+  flat.addPoint(5, 0.95, 0);
+  assert.equal(flat.segments[0].valid, true);
+  assert.deepEqual(flat.segments[0].route.selectedDropLinks, []);
+});
+
+test('shared NavMesh selection routes nearby ground starts to the elevated platform through the stairs', async t => {
+  const physics = new PhysicsManager();
+  await physics.init();
+  const scene = new THREE.Scene();
+  const level = new ChallengeLevel1(scene, physics, new EnvironmentResources());
+  level.build();
+  t.after(() => { level.clear(); physics.world?.free(); physics._eventQueue?.free(); });
+  const nearbyGround = new THREE.Vector3(12, 0, 4.5);
+  const upperPlatform = new THREE.Vector3(24, 4, -20);
+  const ascending = level.navigation.findPath(nearbyGround, upperPlatform);
+  const descending = level.navigation.findPath(upperPlatform, nearbyGround);
+  assert.ok(ascending && descending, 'both endpoints should resolve to a connected walking route');
+  assert.ok(level.navigation.isRouteNavigable(ascending) && level.navigation.isRouteNavigable(descending));
+  assert.ok(ascending.totalDistance < 40 && descending.totalDistance < 40,
+    `routes should avoid a long cliff-side detour: up=${ascending.totalDistance}, down=${descending.totalDistance}`);
+});
+
+test('cliff-side starts use short valid routes to Stage 1 platform via the staircase', async t => {
+  const physics = new PhysicsManager(); await physics.init();
+  const scene = new THREE.Scene(); const level = new ChallengeLevel1(scene, physics, new EnvironmentResources()); level.build();
+  t.after(() => { level.clear(); physics.world?.free(); physics._eventQueue?.free?.(); });
+  const end = new THREE.Vector3(24, 4, -20);
+  const before = [94.98, 170.96, 127.74, 93.81];
+  const limits = [55, 60, 75, 50];
+  for (const [index, start] of [[14, 0, -20], [34, 0, -20], [24, 0, -31], [18, 0, -15]].entries()) {
+    const point = new THREE.Vector3(...start), route = level.navigation.findPath(point, end);
+    assert.ok(route && level.navigation.isRouteNavigable(route));
+    assert.equal(level.navigation._findTriangle(route[0]), level.navigation._nearestTriangle(point).index,
+      'start projection should select the nearby ground surface');
+    assert.ok(route.totalDistance < limits[index],
+      `start=${start}: simplified route ${route.totalDistance.toFixed(2)}m should beat prior ${before[index].toFixed(2)}m detour`);
+    assert.ok(route.some(p => p.x >= 14 && p.x <= 26 && p.z >= -16 && p.z <= 4),
+      'route should approach the physically connected stair corridor');
+  }
+});
+
 test('Stage 1 builds one connected generated NavMesh, exposes debug safely, and cleans up on rebuild', async t => {
   const physics = new PhysicsManager();
   await physics.init();
@@ -717,6 +828,77 @@ test('student Drone smoothly descends the actual Stage 1 staircase on a walking-
     `Drone did not return to lower ground: y=${drone.virtualFeetWorld.y}`);
   assert.ok(maximumVerticalFrameChange < 0.2,
     `stair descent made an abrupt vertical change: ${maximumVerticalFrameChange}`);
+});
+
+test('student Drone waypoint loop keeps vertical support through both Stage 1 stair directions', async t => {
+  const physics = new PhysicsManager();
+  await physics.init();
+  const scene = new THREE.Scene();
+  const level = new ChallengeLevel1(scene, physics, new EnvironmentResources());
+  const waypointManager = new WaypointManager({ sceneManager: { scene }, physics, level,
+    player: { position: new THREE.Vector3(100, 1, 100) } });
+  t.after(() => {
+    waypointManager.dispose(); level.clear(); physics.world?.free(); physics._eventQueue?.free();
+  });
+  level.build();
+  const waypoints = waypointManager.createSystem();
+  waypoints.loop = true;
+  waypoints.addPoint(23.57, 0.95, 10.16);
+  waypoints.addPoint(23.71, 4.95, -18.69);
+  const root = new THREE.Group();
+  root.position.copy(waypoints.points[0].resolvedPosition);
+  root.position.y += 1.1;
+  scene.add(root);
+  scene.updateMatrixWorld(true);
+  const drone = new DroneController(root, {
+    studentCreated: true,
+    studentBehavior: { chase: false, capture: false, patrolSpeed: 2 },
+    navigationManager: level.navigation,
+    engine: { physics, player: { position: new THREE.Vector3(100, 1, 100) } },
+    physics,
+    config: { hoverHeight: 1.1, collisionRadius: 0.45, groundDetectionRadius: 0.25,
+      navigationEnabled: false },
+  });
+  t.after(() => drone.clear());
+  drone.followStudentWaypoint(waypoints);
+  let lastWaypointIndex = drone.studentWaypointIndex;
+  let completedDestinations = 0;
+  let minimumFeetHeight = drone.virtualFeetWorld.y;
+  let maximumVerticalFrameChange = 0;
+  let fallingFrames = 0;
+  const hoverClearance = [];
+  const dt = 1 / 60;
+  for (let frame = 0; frame < 2400 && completedDestinations < 3; frame++) {
+    physics.step(dt);
+    const previousFeetY = drone.virtualFeetWorld.y;
+    drone.update(dt);
+    minimumFeetHeight = Math.min(minimumFeetHeight, drone.virtualFeetWorld.y);
+    maximumVerticalFrameChange = Math.max(maximumVerticalFrameChange,
+      Math.abs(drone.virtualFeetWorld.y - previousFeetY));
+    if (drone.verticalState === 'FALLING') fallingFrames++;
+    const support = drone._queryGround(drone.virtualFeetWorld.x, drone.virtualFeetWorld.z,
+      drone.virtualFeetWorld.y, 0.5, 0.5);
+    if (support && drone.virtualFeetWorld.z >= -16 && drone.virtualFeetWorld.z <= 4) {
+      hoverClearance.push(root.position.y - support.elevation);
+    }
+    if (drone.studentWaypointIndex !== lastWaypointIndex) {
+      completedDestinations++;
+      lastWaypointIndex = drone.studentWaypointIndex;
+    }
+  }
+  assert.ok(completedDestinations >= 3,
+    `loop did not traverse both stair directions: index=${drone.studentWaypointIndex}, position=${drone.virtualFeetWorld.toArray()}`);
+  assert.ok(minimumFeetHeight >= -0.05,
+    `Drone lost vertical support below the lower landing: y=${minimumFeetHeight}`);
+  assert.ok(maximumVerticalFrameChange < 0.03,
+    `stair-following vertical movement should be continuous: max frame change=${maximumVerticalFrameChange}`);
+  assert.ok(fallingFrames < 20,
+    `supported stair transitions should not repeatedly enter FALLING: frames=${fallingFrames}`);
+  assert.ok(hoverClearance.length > 10);
+  assert.ok(Math.min(...hoverClearance) > 0.65 && Math.max(...hoverClearance) < 1.4,
+    `hover clearance should remain safe and bounded: ${Math.min(...hoverClearance)}–${Math.max(...hoverClearance)}`);
+  assert.ok(Math.abs(drone.virtualFeetWorld.y - waypoints.points[0].resolvedPosition.y) < 0.15,
+    `Drone did not return to the lower waypoint: y=${drone.virtualFeetWorld.y}`);
 });
 
 test('active chase turns toward the tracked Player at zero speed, independent of approach routes', async t => {

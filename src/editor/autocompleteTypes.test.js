@@ -119,6 +119,11 @@ test('Drone, Waypoint, and shape members follow the receiver type', async () => 
   assert.ok(shape.includes('bounciness'));
   assert.ok(!shape.some(name => ['addPoint', 'chase', 'capture', 'attack'].includes(name)));
 
+  await expectOnly('const horse = createHorse();\nhorse.|',
+    ['chase', 'chaseSpeed', 'destroy', 'followWaypoint', 'move', 'name', 'patrolSpeed', 'position'],
+    ['mesh', 'physics', 'attack', 'setPosition']);
+  assert.deepEqual(await labels('const horse = createHorse();\nhorse.position.|'), ['x', 'y', 'z']);
+
   const vector = await labels('const box = createCube();\nbox.position.|');
   assert.deepEqual(vector, ['x', 'y', 'z', 'set']);
   const coordinates = await labels('getPlayerPosition().|');
@@ -210,6 +215,8 @@ test('Drone factory option properties stay scoped and use the active default ran
   assert.ok(!lightOptions.some(name => ['chase', 'capture', 'addPoint'].includes(name)));
   const remainingDroneOptions = await labels('createDrone({ chase: false, | });');
   assert.ok(!remainingDroneOptions.includes('chase'));
+  assert.deepEqual(await labels('createHorse({\n  |\n});'),
+    ['position', 'rotation', 'chase', 'patrolSpeed', 'chaseSpeed', 'name', 'duration']);
 });
 
 test('provider registration is idempotent across editor recreation', () => {

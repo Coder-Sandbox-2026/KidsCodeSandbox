@@ -665,7 +665,9 @@ export class WaypointManager {
       traversals: [], visualTraversals: [], maxTerrainCorrection: 0, terrainFallbackCount: 0,
       validationFailureReason: 'A route endpoint is invalid.' };
     const navigation = this.engine.level?.navigation;
-    const foundRoute = navigation?.findPath?.(start, end, { allowDrops: true }) ?? null;
+    const foundRoute = navigation?.findWaypointPath
+      ? navigation.findWaypointPath(start, end, { allowDrops: true })
+      : navigation?.findPath?.(start, end, { allowDrops: true }) ?? null;
     const route = cloneNavigationRoute(foundRoute);
     const valid = Boolean(route && navigation.isRouteNavigable?.(route));
     const queryStart = this._terrainQueryCount;

@@ -1,8 +1,29 @@
 import * as THREE from 'three';
 import { ChallengeLevel1 } from './ChallengeLevel1.js';
 import { PoolWater } from './PoolWater.js';
+import { NavigationManager } from './NavigationManager.js';
+import { ProceduralNavMeshGenerator, PROCEDURAL_NAV_CLEARANCE, PROCEDURAL_NAV_DROP_LINKS } from './ProceduralNavMeshGenerator.js';
+import { DRONE_CONFIG } from './DroneController.js';
+import { cloneLevel15NavMesh } from './Level15NavMeshAsset.js';
 
 const COLORS = [0x00bed3, 0xffca28, 0xf06449, 0x9155d9, 0x3284e8];
+
+function convexHull2D(points) {
+  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (origin, a, b) => (a[0] - origin[0]) * (b[1] - origin[1])
+    - (a[1] - origin[1]) * (b[0] - origin[0]);
+  const lower = [], upper = [];
+  for (const point of sorted) {
+    while (lower.length >= 2 && cross(lower.at(-2), lower.at(-1), point) <= 0) lower.pop();
+    lower.push(point);
+  }
+  for (const point of [...sorted].reverse()) {
+    while (upper.length >= 2 && cross(upper.at(-2), upper.at(-1), point) <= 0) upper.pop();
+    upper.push(point);
+  }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
 
 // Shared construction/lifetime helpers; each named level below defines its own
 // composition. Immutable GPU resources remain owned by EnvironmentResources.
@@ -60,12 +81,13 @@ class ChallengeEnvironment extends ChallengeLevel1 {
   }
 
   _ramp(x, hillFront, height) {
-    const run = 20, thickness = 0.25;
+    const run = 20, width = 4, thickness = 0.25;
     const angle = Math.atan2(height, run), length = Math.hypot(height, run);
-    const mesh = this._mesh(this.resources.box(1, 1, 1, false), this.resources.material(COLORS[0]), x, height / 2 - thickness / 2 * Math.cos(angle), hillFront + run / 2 - thickness / 2 * Math.sin(angle), [4, thickness, length]);
+    const mesh = this._mesh(this.resources.box(1, 1, 1, false), this.resources.material(COLORS[0]), x, height / 2 - thickness / 2 * Math.cos(angle), hillFront + run / 2 - thickness / 2 * Math.sin(angle), [width, thickness, length]);
     mesh.rotation.x = angle;
     mesh.name = 'hillAccessRamp';
-    this._fixed(mesh, this.physics.RAPIER.ColliderDesc.cuboid(2, thickness / 2, length / 2));
+    mesh.userData.proceduralNavigationRamp = { x, hillFront, height, run, width, thickness };
+    this._fixed(mesh, this.physics.RAPIER.ColliderDesc.cuboid(width / 2, thickness / 2, length / 2));
     this.routes.push(mesh);
   }
 
@@ -77,6 +99,13 @@ class ChallengeEnvironment extends ChallengeLevel1 {
     const collider = kind === 'cube' ? RAPIER.ColliderDesc.cuboid(w / 2, h / 2, d / 2) : kind === 'cone' ? RAPIER.ColliderDesc.cone(h / 2, w) : RAPIER.ColliderDesc.cylinder(h / 2, w);
     const body = this._fixed(mesh, collider);
     this.structures.push({ kind, mesh, body });
+    // Keep the navigation footprint aligned with the collider dimensions.
+    // Level 2 consumes these descriptors; later challenge levels remain unchanged.
+    this.navObstacles.push(kind === 'cube'
+      ? { id: `structure-${this.navObstacles.length}`, type: 'rectangle', bounds: {
+        minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2,
+      } }
+      : { id: `structure-${this.navObstacles.length}`, type: 'circle', x, z, radius: w });
     return mesh;
   }
 
@@ -120,6 +149,152 @@ class ChallengeEnvironment extends ChallengeLevel1 {
     }
   }
 
+  _buildProceduralNavigation({ additionalSurfaces = [], additionalGroundCutouts = [], additionalDropBlockers = [],
+    additionalConnections = [],
+    hillGroundCutouts = null,
+    groundObstacleIds = this.navObstacles.map(obstacle => obstacle.id), mergeOverlappingObstacles = false,
+    dropLinks = true, maxLinks = 128, extraDropLinkOptions = {} } = {}) {
+    const edge = PROCEDURAL_NAV_CLEARANCE.elevatedEdge;
+    const agentRadius = PROCEDURAL_NAV_DROP_LINKS.agentRadius;
+    const hillCutouts = this.hills.map(hill => ({ kind: 'rectangle', clearance: edge, bounds: {
+      minX: hill.x - hill.w / 2, maxX: hill.x + hill.w / 2,
+      minZ: hill.z - hill.d / 2, maxZ: hill.z + hill.d / 2,
+    } }));
+    const hillSurfaces = [];
+    const rampSurfaces = [];
+    const rampCutouts = [];
+    const hillDropBlockers = [];
+    for (let index = 0; index < this.hills.length; index++) {
+      const hill = this.hills[index];
+      const bounds = { minX: hill.x - hill.w / 2, maxX: hill.x + hill.w / 2,
+        minZ: hill.z - hill.d / 2, maxZ: hill.z + hill.d / 2 };
+      const minX = bounds.minX + edge, maxX = bounds.maxX - edge;
+      const minZ = bounds.minZ + edge, maxZ = bounds.maxZ - edge;
+      const id = `hill-${index + 1}`;
+      let polygon = [[minX, minZ], [maxX, minZ], [maxX, maxZ], [minX, maxZ]];
+      hillDropBlockers.push({ id: `hill-blocker-${index + 1}`, type: 'box', bounds: {
+        ...bounds, minY: 0, maxY: hill.height,
+      } });
+      if (hill.accessible) {
+        const rampMesh = this.routes.find(route => route.name === 'hillAccessRamp'
+          && Math.abs(route.userData.proceduralNavigationRamp.x - hill.x) < 1e-5
+          && Math.abs(route.userData.proceduralNavigationRamp.height - hill.height) < 1e-5);
+        const layout = rampMesh?.userData.proceduralNavigationRamp;
+        if (!layout) throw new Error(`Accessible hill ${id} is missing its procedural navigation ramp.`);
+        const ramp = { ...layout, minZ: layout.hillFront, maxZ: layout.hillFront + layout.run,
+          rise: layout.height };
+        const rampMinX = ramp.x - ramp.width / 2 + PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+        const rampMaxX = ramp.x + ramp.width / 2 - PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+        polygon = [[minX, minZ], [maxX, minZ], [maxX, maxZ],
+          [rampMaxX, maxZ], [rampMaxX, bounds.maxZ], [rampMinX, bounds.maxZ],
+          [rampMinX, maxZ], [minX, maxZ]];
+        const rampAngle = Math.atan2(ramp.rise, ramp.run);
+        const requiredUnderRampHeight = DRONE_CONFIG.hoverHeight + agentRadius
+          + ramp.thickness * Math.cos(rampAngle);
+        const lowClearanceMinZ = Math.max(ramp.minZ,
+          ramp.maxZ - requiredUnderRampHeight * ramp.run / ramp.rise);
+        const cutoutHalfWidth = ramp.width / 2 + PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+        rampCutouts.push({ kind: 'polygon', points: [
+          [ramp.x - cutoutHalfWidth, lowClearanceMinZ], [ramp.x + cutoutHalfWidth, lowClearanceMinZ],
+          [ramp.x + ramp.width / 2, ramp.maxZ], [ramp.x - ramp.width / 2, ramp.maxZ],
+        ] });
+        rampSurfaces.push({ id: `${id}-ramp`, type: 'ramp', polygon: [
+          [rampMinX, ramp.minZ], [rampMaxX, ramp.minZ],
+          [ramp.x + ramp.width / 2, ramp.maxZ], [ramp.x - ramp.width / 2, ramp.maxZ],
+        ], slope: ramp.rise / ramp.run,
+        heightAt: z => ramp.rise * (ramp.maxZ - z) / ramp.run });
+        hillDropBlockers.push({ id: `${id}-ramp-blocker`, type: 'box', departureOnly: true, bounds: {
+          minX: ramp.x - ramp.width / 2, maxX: ramp.x + ramp.width / 2,
+          minZ: ramp.minZ, maxZ: ramp.maxZ, minY: 0, maxY: ramp.rise,
+        } });
+      }
+      hillSurfaces.push({ id, type: 'elevated', polygon, height: hill.height });
+    }
+    const maxDropHeight = Math.max(0, ...this.hills.map(hill => hill.height),
+      ...additionalSurfaces.map(surface => surface.height ?? 0)) + PROCEDURAL_NAV_DROP_LINKS.launchLift;
+    let mergedObstacleCutouts = [];
+    if (mergeOverlappingObstacles) {
+      const padding = PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+      const expanded = this.navObstacles.map(obstacle => {
+        let points;
+        if (obstacle.type === 'rectangle') {
+          const { minX, maxX, minZ, maxZ } = obstacle.bounds;
+          points = [[minX - padding, minZ - padding], [maxX + padding, minZ - padding],
+            [maxX + padding, maxZ + padding], [minX - padding, maxZ + padding]];
+        } else if (obstacle.type === 'circle') {
+          const radius = obstacle.radius + padding;
+          points = Array.from({ length: 16 }, (_, index) => {
+            const angle = index * Math.PI * 2 / 16;
+            return [obstacle.x + Math.cos(angle) * radius, obstacle.z + Math.sin(angle) * radius];
+          });
+        }
+        if (!points) return { obstacle, points: null, bounds: null };
+        return { obstacle, points, bounds: { minX: Math.min(...points.map(([x]) => x)),
+          maxX: Math.max(...points.map(([x]) => x)), minZ: Math.min(...points.map(([, z]) => z)),
+          maxZ: Math.max(...points.map(([, z]) => z)) } };
+      });
+      const parent = expanded.map((_, index) => index);
+      const find = index => parent[index] === index ? index : (parent[index] = find(parent[index]));
+      for (let i = 0; i < expanded.length; i++) for (let j = i + 1; j < expanded.length; j++) {
+        const a = expanded[i].bounds, b = expanded[j].bounds;
+        if (!a || !b || a.maxX < b.minX || b.maxX < a.minX || a.maxZ < b.minZ || b.maxZ < a.minZ) continue;
+        const left = find(i), right = find(j);
+        if (left !== right) parent[right] = left;
+      }
+      const clusters = new Map();
+      expanded.forEach((item, index) => {
+        if (!item.points) return;
+        const key = find(index);
+        const group = clusters.get(key) ?? [];
+        group.push(item);
+        clusters.set(key, group);
+      });
+      const mergedIds = new Set();
+      const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+      for (const group of clusters.values()) {
+        if (group.length < 2) continue;
+        const points = group.flatMap(item => item.points).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        const lower = [], upper = [];
+        for (const candidate of points) {
+          while (lower.length >= 2 && cross(lower.at(-2), lower.at(-1), candidate) <= 0) lower.pop();
+          lower.push(candidate);
+        }
+        for (const candidate of [...points].reverse()) {
+          while (upper.length >= 2 && cross(upper.at(-2), upper.at(-1), candidate) <= 0) upper.pop();
+          upper.push(candidate);
+        }
+        lower.pop(); upper.pop();
+        mergedObstacleCutouts.push({ kind: 'polygon', points: lower.concat(upper) });
+        for (const item of group) mergedIds.add(item.obstacle.id);
+      }
+      if (mergedIds.size) {
+        const merged = new Set(mergedIds);
+        groundObstacleIds = groundObstacleIds.filter(id => !merged.has(id));
+      }
+    }
+    const padding = PROCEDURAL_NAV_DROP_LINKS.agentRadius + PROCEDURAL_NAV_DROP_LINKS.departureClearance;
+    const padded = blockers => blockers.map(blocker => ({ ...blocker, bounds: {
+      ...blocker.bounds,
+      minX: blocker.bounds.minX - padding, maxX: blocker.bounds.maxX + padding,
+      minZ: blocker.bounds.minZ - padding, maxZ: blocker.bounds.maxZ + padding,
+    } }));
+    return this._buildProceduralNavMesh({
+      surfaces: [
+        { id: 'ground', type: 'ground', bounds: { minX: -69.5, maxX: 69.5, minZ: -69.5, maxZ: 69.5 },
+          edgeClearance: PROCEDURAL_NAV_CLEARANCE.boundaryWall,
+          cutouts: [...(hillGroundCutouts ?? hillCutouts), ...rampCutouts,
+            ...additionalGroundCutouts, ...mergedObstacleCutouts],
+          obstacleIds: groundObstacleIds },
+        ...hillSurfaces, ...additionalSurfaces,
+      ],
+      obstacles: this.navObstacles,
+      connections: [...rampSurfaces, ...additionalConnections],
+      dropLinks,
+      dropLinkOptions: { maxDropHeight, maxLinks, ...extraDropLinkOptions },
+      dropBlockers: padded([...hillDropBlockers, ...additionalDropBlockers]),
+    });
+  }
+
   clear() {
     super.clear();
     this.hills = [];
@@ -155,13 +330,16 @@ class DawnTempleEnvironment extends ChallengeEnvironment {
       x, height / 2 - thickness / 2 * Math.cos(angle), (start + end) / 2 - thickness / 2 * Math.sin(angle), [5, thickness, length]);
     ramp.rotation.x = angle;
     ramp.name = 'templeAccessRamp';
+    ramp.userData.proceduralNavigationRamp = { x, highZ: end, lowZ: start,
+      rise: height, run, width: 5, thickness };
     this._fixed(ramp, this.physics.RAPIER.ColliderDesc.cuboid(2.5, thickness / 2, length / 2));
     const landing = this._mesh(this.resources.box(1, 1, 1, false), this.resources.material(0xd8bd8e),
       x, height - 0.15, z + topWidth / 2 + 1, [5, 0.3, 2]);
     landing.name = 'templeLanding';
     this._fixed(landing, this.physics.RAPIER.ColliderDesc.cuboid(2.5, 0.15, 1));
     this.routes.push(ramp);
-    this.structures.push({ kind: 'pyramid', mesh, x, z, height, topWidth, rampStart: start, ramp, landing });
+    this.structures.push({ kind: 'pyramid', mesh, x, z, width, height, topWidth,
+      rampStart: start, ramp, landing });
   }
 
   _floating(x, z, height, colorIndex, width = 6) {
@@ -169,7 +347,80 @@ class DawnTempleEnvironment extends ChallengeEnvironment {
       x, height, z, [width, 0.6, width]);
     mesh.name = 'floatingTemplePlatform';
     const body = this._fixed(mesh, this.physics.RAPIER.ColliderDesc.cuboid(width / 2, 0.3, width / 2));
-    this.structures.push({ kind: 'floatingPlatform', mesh, body, groundHeight: 0 });
+    this.structures.push({ kind: 'floatingPlatform', mesh, body, x, z, width,
+      surfaceHeight: height + 0.3, groundHeight: 0 });
+  }
+
+  _buildTempleNavigation() {
+    const edge = PROCEDURAL_NAV_CLEARANCE.elevatedEdge;
+    const agentRadius = PROCEDURAL_NAV_DROP_LINKS.agentRadius;
+    const pyramids = this.structures.filter(structure => structure.kind === 'pyramid');
+    const floating = this.structures.filter(structure => structure.kind === 'floatingPlatform');
+    const surfaces = [];
+    const connections = [];
+    const cutouts = [];
+    const dropBlockers = [];
+    for (let index = 0; index < pyramids.length; index++) {
+      const pyramid = pyramids[index];
+      const ramp = pyramid.ramp.userData.proceduralNavigationRamp;
+      const minX = pyramid.x - pyramid.topWidth / 2 + edge;
+      const maxX = pyramid.x + pyramid.topWidth / 2 - edge;
+      const topMinZ = pyramid.z - pyramid.topWidth / 2 + edge;
+      const topMaxZ = pyramid.z + pyramid.topWidth / 2;
+      const landingMinX = pyramid.x - ramp.width / 2 + PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+      const landingMaxX = pyramid.x + ramp.width / 2 - PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+      surfaces.push({ id: `pyramid-${index + 1}-top`, type: 'elevated', height: pyramid.height,
+        polygon: [[minX, topMinZ], [maxX, topMinZ], [maxX, topMaxZ],
+          [landingMaxX, topMaxZ], [landingMaxX, ramp.highZ],
+          [landingMinX, ramp.highZ], [landingMinX, topMaxZ], [minX, topMaxZ]] });
+      const rampMinX = ramp.x - ramp.width / 2 + PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+      const rampMaxX = ramp.x + ramp.width / 2 - PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+      connections.push({ id: `pyramid-${index + 1}-ramp`, type: 'ramp',
+        polygon: [[rampMinX, ramp.highZ], [rampMaxX, ramp.highZ],
+          [ramp.x + ramp.width / 2, ramp.lowZ], [ramp.x - ramp.width / 2, ramp.lowZ]],
+        slope: ramp.rise / ramp.run,
+        heightAt: z => ramp.rise * (ramp.lowZ - z) / ramp.run });
+      const rampAngle = Math.atan2(ramp.rise, ramp.run);
+      const requiredClearance = DRONE_CONFIG.hoverHeight + agentRadius
+        + ramp.thickness * Math.cos(rampAngle);
+      const lowClearanceStart = Math.max(ramp.highZ, ramp.lowZ - requiredClearance * ramp.run / ramp.rise);
+      const cutoutHalfWidth = ramp.width / 2 + PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+      cutouts.push({ kind: 'polygon', points: [
+        [ramp.x - cutoutHalfWidth, lowClearanceStart], [ramp.x + cutoutHalfWidth, lowClearanceStart],
+        [ramp.x + ramp.width / 2, ramp.lowZ], [ramp.x - ramp.width / 2, ramp.lowZ],
+      ] });
+      const footprint = { minX: pyramid.x - pyramid.width / 2, maxX: pyramid.x + pyramid.width / 2,
+        minZ: pyramid.z - pyramid.width / 2, maxZ: pyramid.z + pyramid.width / 2 };
+      cutouts.push({ kind: 'rectangle', clearance: edge, bounds: footprint });
+      dropBlockers.push({ id: `pyramid-${index + 1}-solid`, type: 'box', bounds: {
+        ...footprint, minY: 0, maxY: pyramid.height,
+      } }, { id: `pyramid-${index + 1}-ramp`, type: 'box', departureOnly: true, bounds: {
+        minX: ramp.x - ramp.width / 2, maxX: ramp.x + ramp.width / 2,
+        minZ: ramp.highZ, maxZ: ramp.lowZ, minY: 0, maxY: ramp.rise,
+      } });
+    }
+    for (let index = 0; index < floating.length; index++) {
+      const platform = floating[index];
+      surfaces.push({ id: `floating-platform-${index + 1}`, type: 'elevated',
+        bounds: { minX: platform.x - platform.width / 2, maxX: platform.x + platform.width / 2,
+          minZ: platform.z - platform.width / 2, maxZ: platform.z + platform.width / 2 },
+        edgeClearance: edge, height: platform.surfaceHeight });
+      dropBlockers.push({ id: `floating-platform-${index + 1}-solid`, type: 'box', bounds: {
+        minX: platform.x - platform.width / 2, maxX: platform.x + platform.width / 2,
+        minZ: platform.z - platform.width / 2, maxZ: platform.z + platform.width / 2,
+        minY: platform.surfaceHeight - 0.6, maxY: platform.surfaceHeight,
+      } });
+    }
+    const maxDropHeight = Math.max(0, ...surfaces.map(surface => surface.height))
+      + PROCEDURAL_NAV_DROP_LINKS.launchLift;
+    this._buildProceduralNavMesh({
+      surfaces: [{ id: 'ground', type: 'ground', bounds: { minX: -69.5, maxX: 69.5,
+        minZ: -69.5, maxZ: 69.5 }, edgeClearance: PROCEDURAL_NAV_CLEARANCE.boundaryWall,
+      cutouts, obstacleIds: this.navObstacles.filter(obstacle => obstacle.surfaceType !== 'elevated')
+        .map(obstacle => obstacle.id) }, ...surfaces],
+      connections, obstacles: this.navObstacles, dropLinks: true,
+      dropLinkOptions: { maxDropHeight, maxLinks: 128 }, dropBlockers,
+    });
   }
 }
 
@@ -182,6 +433,7 @@ export class ChallengeLevel10 extends DawnTempleEnvironment {
       this._floating(x, z, height, color);
     }
     this._finish([[-53, -48], [-52, 43], [52, 42], [51, -47], [12, 48]]);
+    this._buildTempleNavigation();
   }
 }
 
@@ -195,6 +447,7 @@ export class ChallengeLevel11 extends DawnTempleEnvironment {
       this._floating(x, z, height, color);
     }
     this._finish([[-55, -50], [53, -53], [52, 45], [-53, 49], [0, 52]]);
+    this._buildTempleNavigation();
   }
 }
 
@@ -440,6 +693,52 @@ export class SnowValleyLevel extends ChallengeLevel1 {
     }
     this._snowDrifts([[-28, -12, 1.4], [-7, -22, 1.1], [35, 4, 1.25], [38, -12, 0.9], [-39, 7, 1.1]]);
     this._buildClouds();
+    const steps = Array.from({ length: 7 }, (_, index) => ({
+      id: `snow-step-${index + 1}`, x: 18, z: -8 - index * 3.2,
+      width: 8, depth: 3.2, height: (index + 1) * 0.55,
+    }));
+    const lookout = { x: 18, z: -31, width: 18, depth: 14, height: lookoutBodyTop };
+    const groundObstacles = this.navObstacles.filter(obstacle => obstacle.surfaceType !== 'elevated');
+    const elevatedObstacles = this.navObstacles.filter(obstacle => obstacle.surfaceType === 'elevated');
+    const stepMinZ = Math.min(...steps.map(step => step.z - step.depth / 2));
+    const stepMaxZ = Math.max(...steps.map(step => step.z + step.depth / 2));
+    const stairCutout = { kind: 'rectangle', clearance: PROCEDURAL_NAV_CLEARANCE.staticObstacle,
+      bounds: { minX: 18 - 4, maxX: 18 + 4, minZ: stepMinZ, maxZ: stepMaxZ } };
+    const padding = PROCEDURAL_NAV_DROP_LINKS.agentRadius + PROCEDURAL_NAV_DROP_LINKS.departureClearance;
+    const padBlocker = blocker => ({ ...blocker, bounds: { ...blocker.bounds,
+      minX: blocker.bounds.minX - padding, maxX: blocker.bounds.maxX + padding,
+      minZ: blocker.bounds.minZ - padding, maxZ: blocker.bounds.maxZ + padding } });
+    this._buildProceduralNavMesh({
+      surfaces: [
+        { id: 'snow-meadow', type: 'ground', bounds: { minX: -69.5, maxX: 69.5,
+          minZ: -69.5, maxZ: 69.5 }, edgeClearance: PROCEDURAL_NAV_CLEARANCE.boundaryWall,
+        cutouts: [stairCutout], obstacleIds: groundObstacles.map(obstacle => obstacle.id) },
+        ...steps.map(step => ({ id: step.id, type: 'elevated', height: step.height,
+          bounds: { minX: step.x - step.width / 2, maxX: step.x + step.width / 2,
+            minZ: step.z - step.depth / 2, maxZ: step.z + step.depth / 2 },
+          edgeClearance: PROCEDURAL_NAV_CLEARANCE.elevatedEdge })),
+        { id: 'snow-lookout', type: 'elevated', height: lookout.height,
+          bounds: { minX: lookout.x - lookout.width / 2, maxX: lookout.x + lookout.width / 2,
+            minZ: lookout.z - lookout.depth / 2, maxZ: lookout.z + lookout.depth / 2 },
+          edgeClearance: PROCEDURAL_NAV_CLEARANCE.elevatedEdge,
+          obstacleIds: elevatedObstacles.map(obstacle => obstacle.id) },
+      ],
+      obstacles: this.navObstacles,
+      dropLinks: true,
+      dropLinkOptions: { maxDropHeight: lookout.height + PROCEDURAL_NAV_DROP_LINKS.launchLift, maxLinks: 128 },
+      dropBlockers: [
+        ...steps.map(step => padBlocker({ id: step.id, type: 'box', bounds: {
+          minX: step.x - step.width / 2, maxX: step.x + step.width / 2,
+          minZ: step.z - step.depth / 2, maxZ: step.z + step.depth / 2,
+          minY: 0, maxY: step.height,
+        } })),
+        padBlocker({ id: 'snow-lookout-body', type: 'box', bounds: {
+          minX: lookout.x - lookout.width / 2, maxX: lookout.x + lookout.width / 2,
+          minZ: lookout.z - lookout.depth / 2, maxZ: lookout.z + lookout.depth / 2,
+          minY: lookout.height - lookoutBodyHeight, maxY: lookout.height,
+        } }),
+      ],
+    });
   }
 
   _rock(x, z, size, color) {
@@ -496,6 +795,9 @@ export class SnowValleyLevel extends ChallengeLevel1 {
     this.physics.world.createCollider(this.physics.RAPIER.ColliderDesc.cylinder(1.5 * size, 0.4 * size)
       .setFriction(0.9), body);
     this.physicsBodies.push(body);
+    this.navObstacles.push({ id: `snow-tree-${x}-${z}-${size}`, type: 'circle', x, z,
+      radius: 0.4 * size, minY: groundY, maxY: groundY + 3 * size,
+      surfaceType: groundY > 0 ? 'elevated' : 'ground' });
   }
 }
 
@@ -610,6 +912,8 @@ export class SnowMazeLevel extends SnowValleyLevel {
     }
     this._snowDrifts([[-44, 8, 1.2], [18, -16, 1], [31, 5, 1.3], [-5, 31, 0.9]]);
     this._buildClouds();
+    this._buildMazeNavigation({ originX, originZ, rows, columns, cellSize, openEdges, edgeKey,
+      entrance: [0, rows - 1], exit: [columns - 1, 0] });
   }
 
   _addMazeRuns(indices, callback) {
@@ -624,6 +928,55 @@ export class SnowMazeLevel extends SnowValleyLevel {
       }
       previous = sorted[i];
     }
+  }
+
+  _buildMazeNavigation({ originX, originZ, rows, columns, cellSize, openEdges, edgeKey, entrance, exit }) {
+    const inset = 1.05; // half wall thickness plus the Drone's static obstacle clearance
+    const join = 0.001;
+    const worldMin = -69.5, worldMax = 69.5;
+    const surfaces = [];
+    const rect = (id, minX, maxX, minZ, maxZ) => {
+      if (maxX - minX < 1.1 || maxZ - minZ < 1.1) return;
+      surfaces.push({ id, type: 'ground', bounds: { minX, maxX, minZ, maxZ } });
+    };
+    const opened = (a, b) => openEdges.has(edgeKey(a, b));
+
+    for (let row = 0; row < rows; row++) {
+      for (let column = 0; column < columns; column++) {
+        const x0 = originX + column * cellSize, z0 = originZ + row * cellSize;
+        const x1 = x0 + cellSize, z1 = z0 + cellSize;
+        rect(`maze-cell-${column}-${row}`, x0 + inset, x1 - inset, z0 + inset, z1 - inset);
+        if (column + 1 < columns && opened([column, row], [column + 1, row])) {
+          rect(`maze-east-door-${column}-${row}`, x1 - inset, x1 + inset,
+            z0 + inset - join, z1 - inset + join);
+        }
+        if (row + 1 < rows && opened([column, row], [column, row + 1])) {
+          rect(`maze-south-door-${column}-${row}`, x0 + inset - join, x1 - inset + join,
+            z1 - inset, z1 + inset);
+        }
+      }
+    }
+
+    const entranceX0 = originX + entrance[0] * cellSize + inset;
+    const entranceX1 = originX + (entrance[0] + 1) * cellSize - inset;
+    const exitX0 = originX + exit[0] * cellSize + inset;
+    const exitX1 = originX + (exit[0] + 1) * cellSize - inset;
+    rect('maze-entrance', entranceX0, entranceX1, originZ + rows * cellSize - inset,
+      originZ + rows * cellSize + inset);
+    rect('maze-exit', exitX0, exitX1, originZ - inset, originZ + inset);
+    const mazeMinX = originX - inset, mazeMaxX = originX + columns * cellSize + inset;
+    const mazeMinZ = originZ - inset, mazeMaxZ = originZ + rows * cellSize + inset;
+    const cuts = [...new Set([worldMin, mazeMinX, mazeMaxX, worldMax, entranceX0, entranceX1, exitX0, exitX1])]
+      .sort((a, b) => a - b);
+    for (let i = 0; i + 1 < cuts.length; i++) {
+      rect(`snowfield-north-${i}`, cuts[i], cuts[i + 1], worldMin, mazeMinZ);
+      rect(`snowfield-south-${i}`, cuts[i], cuts[i + 1], mazeMaxZ, worldMax);
+    }
+    rect('snowfield-west', worldMin, mazeMinX, mazeMinZ, mazeMaxZ);
+    rect('snowfield-east', mazeMaxX, worldMax, mazeMinZ, mazeMaxZ);
+
+    const trees = this.navObstacles.filter(obstacle => obstacle.surfaceType === 'ground');
+    this._buildProceduralNavMesh({ surfaces, obstacles: trees, dropLinks: false });
   }
 
   _mazeWall(width, depth, x, z, height, color, snow, rounded = true) {
@@ -786,6 +1139,8 @@ export class FrozenLabyrinthLevel extends SnowMazeLevel {
     }
     this._snowDrifts([[-44, 8, 1.2], [27, -16, 1], [39, 10, 1.3], [-7, 34, 0.9]]);
     this._buildClouds();
+    this._buildMazeNavigation({ originX, originZ, rows, columns, cellSize, openEdges, edgeKey,
+      entrance: [0, rows - 1], exit: [columns - 1, 0] });
   }
 }
 
@@ -793,6 +1148,7 @@ export class FrozenLabyrinthLevel extends SnowMazeLevel {
 export class FrozenHighlandsLevel extends SnowValleyLevel {
   build() {
     if (this.meshes.length) return;
+    this.highlandDropBlockers = [];
     const snow = 0xeaf6ff;
     const snowBlue = 0xc8e4f4;
     const ice = 0x32c6d8;
@@ -817,7 +1173,7 @@ export class FrozenHighlandsLevel extends SnowValleyLevel {
     this._highlandPlatform(24, -12, 8, 10, 6, lavender);
     this._highlandRamp(0, 25, 14, 8, 0, 2, ice);
     this._highlandRamp(0, 6, 9, 8, 2, 4, lavender);
-    this._highlandRamp(0, -7, 13, 8, 4, 6, deepIce);
+    this._highlandRamp(0, -7, 9, 8, 4, 6, deepIce);
 
     // Three broad overpasses leave clear ground-level routes underneath.
     this._highlandBridge(0, 4, 28, 4, 4, ice, 'mainIceOverpass');
@@ -847,7 +1203,35 @@ export class FrozenHighlandsLevel extends SnowValleyLevel {
     }
     this._snowDrifts([[-55, 35, 1.2], [55, 35, 1], [-55, -35, 1.1], [52, -35, 0.9], [15, 35, 0.8]]);
     this._buildClouds();
-    // Highest accessible destination on the eastern high platform.
+    this._buildImportedHighlandsNavigation();
+  }
+
+  _buildImportedHighlandsNavigation() {
+    this.navigationRoot = cloneLevel15NavMesh();
+    // The external NavMesh only describes walkable surfaces. Keep the existing
+    // downward-link generator from proposing flights through Level 15 solids.
+    this.navigationRoot.userData.dropLinkBlockers = [
+      ...this.highlandDropBlockers,
+      ...this.navObstacles.filter(obstacle => obstacle.type === 'circle').map(obstacle => ({
+        id: obstacle.id,
+        type: 'box',
+        surfaceCategory: 'obstacle',
+        bounds: {
+          minX: obstacle.x - obstacle.radius, maxX: obstacle.x + obstacle.radius,
+          minZ: obstacle.z - obstacle.radius, maxZ: obstacle.z + obstacle.radius,
+          minY: obstacle.minY, maxY: obstacle.maxY,
+        },
+      })),
+    ];
+    this.scene.add(this.navigationRoot);
+    const started = globalThis.performance?.now?.() ?? Date.now();
+    this.navigation = new NavigationManager(this.navigationRoot, { pointTolerance: 0.0005, verticalTolerance: 0.05 });
+    const generationTimeMs = (globalThis.performance?.now?.() ?? Date.now()) - started;
+    const diagnostics = this.navigation.getDiagnostics();
+    this.navigationStats = { ...diagnostics, source: 'imported', triangleCount: this.navigation.triangles.length,
+      connectedComponentCount: this.navigation.getConnectedComponentCount(), generationTimeMs,
+      warnings: this.navigation.triangles.length === 344 ? [] : ['Unexpected Level 15 NavMesh triangle count.'] };
+    this.navigationClearances = null;
   }
 
   _highlandGradientGeometry(geometry, color) {
@@ -889,6 +1273,10 @@ export class FrozenHighlandsLevel extends SnowValleyLevel {
   }
 
   _highlandPlatform(x, z, width, depth, height, color) {
+    this.highlandDropBlockers.push({ type: 'box', surfaceCategory: 'platform', bounds: {
+      minX: x - width / 2, maxX: x + width / 2, minZ: z - depth / 2, maxZ: z + depth / 2,
+      minY: height - 0.7, maxY: height,
+    } });
     const body = this._highlandMesh(this.resources.box(width, 0.7, depth, false), color,
       x, height - 0.35, z, [1, 1, 1], 'highlandPlatformBody');
     this._highlandFixed(body, this.physics.RAPIER.ColliderDesc.cuboid(width / 2, 0.35, depth / 2));
@@ -904,15 +1292,26 @@ export class FrozenHighlandsLevel extends SnowValleyLevel {
     const rise = highY - lowY;
     const angle = Math.atan2(rise, run);
     const length = Math.hypot(run, rise);
+    const centerY = lowY + rise / 2 - thickness * 0.5 * Math.cos(angle);
+    const centerZ = highZ + run / 2 - thickness * 0.5 * Math.sin(angle);
+    const halfZ = length * 0.5 * Math.cos(angle) + thickness * 0.5 * Math.sin(angle);
+    this.highlandDropBlockers.push({ type: 'box', surfaceCategory: 'ramp', departureOnly: true, bounds: {
+      minX: x - width / 2, maxX: x + width / 2,
+      minZ: centerZ - halfZ, maxZ: centerZ + halfZ,
+      minY: lowY - thickness, maxY: highY,
+    } });
     const mesh = this._highlandMesh(this.resources.box(1, 1, 1, false), color,
-      x, lowY + rise / 2 - thickness * 0.5 * Math.cos(angle),
-      highZ + run / 2 - thickness * 0.5 * Math.sin(angle),
+      x, centerY, centerZ,
       [width, thickness, length], 'highlandWalkableRamp');
     mesh.rotation.x = angle;
     this._highlandFixed(mesh, this.physics.RAPIER.ColliderDesc.cuboid(width / 2, thickness / 2, length / 2));
   }
 
   _highlandBridge(x, z, width, depth, height, color, name) {
+    this.highlandDropBlockers.push({ type: 'box', surfaceCategory: 'bridge', bounds: {
+      minX: x - width / 2, maxX: x + width / 2, minZ: z - depth / 2, maxZ: z + depth / 2,
+      minY: height - 0.7, maxY: height,
+    } });
     const body = this._highlandMesh(this.resources.box(width, 0.7, depth, false), color,
       x, height - 0.35, z, [1, 1, 1], name);
     this._highlandFixed(body, this.physics.RAPIER.ColliderDesc.cuboid(width / 2, 0.35, depth / 2));
@@ -922,11 +1321,20 @@ export class FrozenHighlandsLevel extends SnowValleyLevel {
     snow.castShadow = false;
     snow.receiveShadow = false;
     for (const supportX of [x - width / 2 + 2, x + width / 2 - 2]) {
+      this.highlandDropBlockers.push({ type: 'box', surfaceCategory: 'support', bounds: {
+        minX: supportX - 0.6, maxX: supportX + 0.6,
+        minZ: z - (depth - 0.4) / 2, maxZ: z + (depth - 0.4) / 2,
+        minY: 0, maxY: height - 0.35,
+      } });
       this._box(1.2, height - 0.35, depth - 0.4, supportX, (height - 0.35) / 2, z, color, true);
     }
   }
 
   _highlandTower(x, z, radius, height, color) {
+    this.highlandDropBlockers.push({ type: 'box', surfaceCategory: 'obstacle', bounds: {
+      minX: x - radius, maxX: x + radius, minZ: z - radius, maxZ: z + radius,
+      minY: 0, maxY: height,
+    } });
     const geometry = new THREE.CylinderGeometry(radius, radius, height, 12, 3);
     const tower = this._highlandMesh(geometry, color, x, height / 2, z, [1, 1, 1], 'highlandIceTower');
     this._highlandFixed(tower, this.physics.RAPIER.ColliderDesc.cylinder(height / 2, radius));
@@ -947,24 +1355,174 @@ export class FrozenHighlandsLevel extends SnowValleyLevel {
 export class ChallengeLevel2 extends ChallengeEnvironment {
   build() {
     if (!this._begin()) return;
-    this._hill(-14, -20, 14, 14, 6, true);
-    this._hill(10, -20, 14, 14, 6);
-    const bridge = this._box(10, 0.5, 4, -2, 5.75, -20, 0xc78b45);
+    const hillWest = { x: -14, z: -20, width: 14, depth: 14, height: 6, accessible: true };
+    const hillEast = { x: 10, z: -20, width: 14, depth: 14, height: 6, accessible: false };
+    const bridgeLayout = { x: -2, z: -20, width: 10, depth: 4, height: 6 };
+    this._hill(hillWest.x, hillWest.z, hillWest.width, hillWest.depth, hillWest.height, hillWest.accessible);
+    this._hill(hillEast.x, hillEast.z, hillEast.width, hillEast.depth, hillEast.height, hillEast.accessible);
+    const bridge = this._box(bridgeLayout.width, 0.5, bridgeLayout.depth, bridgeLayout.x,
+      bridgeLayout.height - 0.25, bridgeLayout.z, 0xc78b45);
     bridge.name = 'hillBridge';
-    this.bridges.push(bridge);
+    this.bridges.push({ mesh: bridge, ...bridgeLayout });
     [[-36, -30, 3, 13], [-40, 10, 2, 9], [36, -32, 4, 17], [34, 20, 3, 12], [-22, 28, 2, 6], [14, 32, 3, 10]].forEach(([x,z,w,h], i) => this._tower('cube', x,z,w,h,i));
     this._finish([[-44,-38], [-42,30,1.1], [43,35], [40,-12,0.9]]);
+
+    // Keep each level surface independently navigable: only solid hill blocks
+    // and the ramp's low-clearance section are cut out of ground navigation.
+    // The bridge and high-clearance ramp sections intentionally overlap the floor.
+    const west = hillWest, east = hillEast, bridgeBounds = bridgeLayout;
+    const bridgeMinZ = bridgeBounds.z - bridgeBounds.depth / 2;
+    const bridgeMaxZ = bridgeBounds.z + bridgeBounds.depth / 2;
+    const rampMesh = this.routes.find(route => route.name === 'hillAccessRamp');
+    const rampLayout = rampMesh?.userData.proceduralNavigationRamp;
+    if (!rampLayout) throw new Error('Level 2 access ramp is missing its procedural navigation layout.');
+    const ramp = { ...rampLayout, minZ: rampLayout.hillFront, maxZ: rampLayout.hillFront + rampLayout.run,
+      rise: rampLayout.height };
+    const edge = PROCEDURAL_NAV_CLEARANCE.elevatedEdge;
+    const stairSide = PROCEDURAL_NAV_CLEARANCE.staircaseSide;
+    const agentRadius = PROCEDURAL_NAV_DROP_LINKS.agentRadius;
+    const bridgeSafeMinZ = bridgeMinZ + edge;
+    const bridgeSafeMaxZ = bridgeMaxZ - edge;
+    const rampMinX = ramp.x - ramp.width / 2 + stairSide;
+    const rampMaxX = ramp.x + ramp.width / 2 - stairSide;
+    // Keep ground navigation only where the ramp underside clears the Drone's
+    // existing hover height plus collision radius. Include the plate thickness
+    // along the surface normal and the shared static obstacle margin laterally.
+    const rampAngle = Math.atan2(ramp.rise, ramp.run);
+    const requiredUnderRampHeight = DRONE_CONFIG.hoverHeight + agentRadius
+      + ramp.thickness * Math.cos(rampAngle);
+    const lowClearanceMinZ = Math.max(ramp.minZ, ramp.maxZ - requiredUnderRampHeight * ramp.run / ramp.rise);
+    const rampCutoutHalfWidth = ramp.width / 2 + PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+    const lowRampCutout = [
+      [ramp.x - rampCutoutHalfWidth, lowClearanceMinZ],
+      [ramp.x + rampCutoutHalfWidth, lowClearanceMinZ],
+      [ramp.x + ramp.width / 2, ramp.maxZ],
+      [ramp.x - ramp.width / 2, ramp.maxZ],
+    ];
+    const hillPolygon = (hill, bridgeSide = null, joinsRamp = false) => {
+      const minX = hill.x - hill.width / 2, maxX = hill.x + hill.width / 2;
+      const minZ = hill.z - hill.depth / 2, maxZ = hill.z + hill.depth / 2;
+      const insetMinX = minX + edge, insetMaxX = maxX - edge;
+      const insetMinZ = minZ + edge, insetMaxZ = maxZ - edge;
+      const points = [[insetMinX, insetMinZ], [insetMaxX, insetMinZ]];
+      if (bridgeSide === 'right') points.push([insetMaxX, bridgeSafeMinZ], [maxX, bridgeSafeMinZ],
+        [maxX, bridgeSafeMaxZ], [insetMaxX, bridgeSafeMaxZ]);
+      points.push([insetMaxX, insetMaxZ]);
+      if (joinsRamp) points.push([rampMaxX, insetMaxZ], [rampMaxX, maxZ], [rampMinX, maxZ], [rampMinX, insetMaxZ]);
+      points.push([insetMinX, insetMaxZ]);
+      if (bridgeSide === 'left') points.push([insetMinX, bridgeSafeMaxZ], [minX, bridgeSafeMaxZ],
+        [minX, bridgeSafeMinZ], [insetMinX, bridgeSafeMinZ]);
+      return points;
+    };
+    const hillCutouts = [west, east].map(hill => ({ kind: 'rectangle', clearance: edge, bounds: {
+      minX: hill.x - hill.width / 2, maxX: hill.x + hill.width / 2,
+      minZ: hill.z - hill.depth / 2, maxZ: hill.z + hill.depth / 2,
+    } }));
+    const maxDropHeight = Math.max(west.height, east.height, bridgeBounds.height)
+      + PROCEDURAL_NAV_DROP_LINKS.launchLift;
+    const dropBlockerPadding = PROCEDURAL_NAV_DROP_LINKS.agentRadius
+      + PROCEDURAL_NAV_DROP_LINKS.departureClearance;
+    const paddedDropBlocker = (blocker, bounds) => ({ ...blocker, bounds: {
+      ...bounds,
+      minX: bounds.minX - dropBlockerPadding, maxX: bounds.maxX + dropBlockerPadding,
+      minZ: bounds.minZ - dropBlockerPadding, maxZ: bounds.maxZ + dropBlockerPadding,
+    } });
+    const generated = new ProceduralNavMeshGenerator().generate({
+      surfaces: [
+        { id: 'ground', type: 'ground', bounds: { minX: -69.5, maxX: 69.5, minZ: -69.5, maxZ: 69.5 },
+          edgeClearance: PROCEDURAL_NAV_CLEARANCE.boundaryWall,
+          cutouts: [...hillCutouts, { kind: 'polygon', points: lowRampCutout }],
+          obstacleIds: this.navObstacles.map(obstacle => obstacle.id) },
+        { id: 'west-hill', type: 'elevated', polygon: hillPolygon(west, 'right', true), height: west.height },
+        { id: 'east-hill', type: 'elevated', polygon: hillPolygon(east, 'left', false), height: east.height },
+        { id: 'bridge', type: 'elevated', polygon: [
+          [bridgeBounds.x - bridgeBounds.width / 2, bridgeSafeMinZ],
+          [bridgeBounds.x + bridgeBounds.width / 2, bridgeSafeMinZ],
+          [bridgeBounds.x + bridgeBounds.width / 2, bridgeSafeMaxZ],
+          [bridgeBounds.x - bridgeBounds.width / 2, bridgeSafeMaxZ],
+        ], height: bridgeBounds.height },
+      ],
+      obstacles: this.navObstacles,
+      connections: [{ id: 'west-hill-ramp', type: 'ramp', polygon: [
+        [rampMinX, ramp.minZ], [rampMaxX, ramp.minZ],
+        [ramp.x + ramp.width / 2, ramp.maxZ], [ramp.x - ramp.width / 2, ramp.maxZ],
+      ], slope: ramp.rise / (ramp.maxZ - ramp.minZ),
+      heightAt: z => ramp.rise * (ramp.maxZ - z) / (ramp.maxZ - ramp.minZ) }],
+      dropLinks: true,
+      dropLinkOptions: { maxDropHeight, sourceSurfaceTypes: ['elevated', 'ramp'] },
+      dropBlockers: [
+        ...[west, east].map((hill, index) => paddedDropBlocker({ id: `stage2-hill-${index + 1}`, type: 'box' }, {
+          minX: hill.x - hill.width / 2, maxX: hill.x + hill.width / 2,
+          minZ: hill.z - hill.depth / 2, maxZ: hill.z + hill.depth / 2,
+          minY: 0, maxY: hill.height,
+        })),
+        paddedDropBlocker({ id: 'stage2-bridge', type: 'box' }, {
+          minX: bridgeBounds.x - bridgeBounds.width / 2, maxX: bridgeBounds.x + bridgeBounds.width / 2,
+          minZ: bridgeMinZ, maxZ: bridgeMaxZ,
+          minY: bridgeBounds.height - 0.5, maxY: bridgeBounds.height,
+        }),
+        paddedDropBlocker({ id: 'stage2-ramp', type: 'box', departureOnly: true }, {
+          minX: ramp.x - ramp.width / 2, maxX: ramp.x + ramp.width / 2,
+          minZ: ramp.minZ, maxZ: ramp.maxZ, minY: 0, maxY: ramp.rise,
+        }),
+      ],
+    });
+    this.navigationRoot = generated.root;
+    this.navigationStats = generated.stats;
+    this.navigationClearances = generated.clearances;
+    this.scene.add(this.navigationRoot);
+    this.navigation = new NavigationManager(this.navigationRoot, { pointTolerance: 0.0005, verticalTolerance: 0.05 });
+    this.navigationStats.connectedComponentCount = this.navigation.getConnectedComponentCount();
   }
 }
 
 export class ChallengeLevel3 extends ChallengeEnvironment {
   build() {
     if (!this._begin()) return;
-    this._hill(-30,-30,14,12,8);
-    this._hill(28,-32,18,14,10);
-    this._hill(30,28,12,16,7);
-    [[-42,-10,3,14], [-22,25,4,18], [15,-18,2.5,11], [42,8,3.5,17], [-38,36,2,9], [12,35,3,13]].forEach(([x,z,r,h], i) => this._tower('cone',x,z,r,h,i));
+    const hills = [
+      { id: 'west', x: -30, z: -30, width: 14, depth: 12, height: 8 },
+      { id: 'northeast', x: 28, z: -32, width: 18, depth: 14, height: 10 },
+      { id: 'southeast', x: 30, z: 28, width: 12, depth: 16, height: 7 },
+    ];
+    const towers = [[-42,-10,3,14], [-22,25,4,18], [15,-18,2.5,11], [42,8,3.5,17], [-38,36,2,9], [12,35,3,13]];
+    for (const hill of hills) this._hill(hill.x, hill.z, hill.width, hill.depth, hill.height);
+    towers.forEach(([x,z,r,h], i) => this._tower('cone',x,z,r,h,i));
     this._finish([[-44,-40], [-45,18], [42,-40,1.15], [44,37,0.9]]);
+
+    const edge = PROCEDURAL_NAV_CLEARANCE.elevatedEdge;
+    const hillCutouts = hills.map(hill => ({ kind: 'rectangle', clearance: edge, bounds: {
+      minX: hill.x - hill.width / 2, maxX: hill.x + hill.width / 2,
+      minZ: hill.z - hill.depth / 2, maxZ: hill.z + hill.depth / 2,
+    } }));
+    const dropPadding = PROCEDURAL_NAV_DROP_LINKS.agentRadius + PROCEDURAL_NAV_DROP_LINKS.departureClearance;
+    const dropBlockers = hills.map(hill => ({ id: `stage3-${hill.id}-hill`, type: 'box', bounds: {
+      minX: hill.x - hill.width / 2 - dropPadding, maxX: hill.x + hill.width / 2 + dropPadding,
+      minZ: hill.z - hill.depth / 2 - dropPadding, maxZ: hill.z + hill.depth / 2 + dropPadding,
+      minY: 0, maxY: hill.height,
+    } }));
+    const maxDropHeight = Math.max(...hills.map(hill => hill.height)) + PROCEDURAL_NAV_DROP_LINKS.launchLift;
+    const generated = new ProceduralNavMeshGenerator().generate({
+      name: 'NavMesh',
+      surfaces: [
+        { id: 'ground', type: 'ground', bounds: { minX: -69.5, maxX: 69.5, minZ: -69.5, maxZ: 69.5 },
+          edgeClearance: PROCEDURAL_NAV_CLEARANCE.boundaryWall, cutouts: hillCutouts,
+          obstacleIds: this.navObstacles.map(obstacle => obstacle.id) },
+        ...hills.map(hill => ({ id: `${hill.id}-hill`, type: 'elevated', bounds: {
+          minX: hill.x - hill.width / 2, maxX: hill.x + hill.width / 2,
+          minZ: hill.z - hill.depth / 2, maxZ: hill.z + hill.depth / 2,
+        }, edgeClearance: edge, height: hill.height })),
+      ],
+      obstacles: this.navObstacles,
+      dropLinks: true,
+      dropLinkOptions: { maxDropHeight, maxLinks: 96 },
+      dropBlockers,
+    });
+    this.navigationRoot = generated.root;
+    this.navigationStats = generated.stats;
+    this.navigationClearances = generated.clearances;
+    this.scene.add(this.navigationRoot);
+    this.navigation = new NavigationManager(this.navigationRoot, { pointTolerance: 0.0005, verticalTolerance: 0.05 });
+    this.navigationStats.connectedComponentCount = this.navigation.getConnectedComponentCount();
   }
 }
 
@@ -972,10 +1530,14 @@ export class ChallengeLevel4 extends ChallengeEnvironment {
   environment = 'sunset';
   build() {
     if (!this._begin()) return;
-    this._hill(-28,-28,20,12,4,true);
-    this._hill(32,25,12,18,6);
+    const hills = [
+      { x: -28, z: -28, w: 20, d: 12, height: 4, accessible: true },
+      { x: 32, z: 25, w: 12, d: 18, height: 6, accessible: false },
+    ];
+    hills.forEach(hill => this._hill(hill.x, hill.z, hill.w, hill.d, hill.height, hill.accessible));
     [[-42,14,2,12], [-29,23,3,18], [-15,30,2.5,9], [25,-20,2,16], [36,-26,3,20], [43,-8,1.5,11]].forEach(([x,z,r,h], i) => this._tower('cylinder',x,z,r,h,i));
     this._finish([[-43,-38], [-42,35], [46,35], [46,-38]]);
+    this._buildProceduralNavigation();
   }
 }
 
@@ -983,16 +1545,83 @@ export class ChallengeLevel5 extends ChallengeEnvironment {
   environment = 'sunset';
   build() {
     if (!this._begin()) return;
-    this._hill(28,-28,18,14,4,true);
-    this._hill(-34,26,14,12,5);
-    this._arch(-26,-22,9,0);
-    this._arch(30,22,12,2);
-    this._arch(-28,12,7,4);
-    this._platform(-20,-14,1,0);
-    this._platform(-23,-18,1.75,1);
-    this._platform(-26,-22,2.5,0);
-    this._platform(22,20,1,1);
+    const hills = [
+      { x: 28, z: -28, w: 18, d: 14, height: 4, accessible: true },
+      { x: -34, z: 26, w: 14, d: 12, height: 5, accessible: false },
+    ];
+    const arches = [[-26,-22,9,0], [30,22,12,2], [-28,12,7,4]];
+    const platforms = [
+      { x: -20, z: -14, height: 1, color: 0, width: 4, depth: 4 },
+      { x: -23, z: -18, height: 1.75, color: 1, width: 4, depth: 4 },
+      { x: -26, z: -22, height: 2.5, color: 0, width: 4, depth: 4 },
+      { x: 22, z: 20, height: 1, color: 1, width: 4, depth: 4 },
+    ];
+    hills.forEach(hill => this._hill(hill.x, hill.z, hill.w, hill.d, hill.height, hill.accessible));
+    arches.forEach(([x,z,height,color]) => this._arch(x,z,height,color));
+    platforms.forEach(platform => this._platform(platform.x, platform.z, platform.height,
+      platform.color, platform.width, platform.depth));
     this._finish([[-44,-35], [-44,38], [43,34], [43,-39]]);
+    const platformBounds = platform => ({ minX: platform.x - platform.width / 2, maxX: platform.x + platform.width / 2,
+      minZ: platform.z - platform.depth / 2, maxZ: platform.z + platform.depth / 2 });
+    const lowPlatforms = platforms.filter(platform => platform.height - 0.5
+      < DRONE_CONFIG.hoverHeight + PROCEDURAL_NAV_DROP_LINKS.agentRadius);
+    const platformCutoutBounds = platform => {
+      const bounds = platformBounds(platform), clearance = PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+      return { minX: bounds.minX - clearance, maxX: bounds.maxX + clearance,
+        minZ: bounds.minZ - clearance, maxZ: bounds.maxZ + clearance };
+    };
+    const stair1 = platformCutoutBounds(platforms[0]), stair2 = platformCutoutBounds(platforms[1]);
+    const stairUnion = { kind: 'polygon', points: [
+      [stair2.minX, stair2.minZ], [stair2.maxX, stair2.minZ],
+      [stair2.maxX, stair1.minZ], [stair1.maxX, stair1.minZ],
+      [stair1.maxX, stair1.maxZ], [stair1.minX, stair1.maxZ],
+      [stair1.minX, stair2.maxZ], [stair2.minX, stair2.maxZ],
+    ] };
+    const stairArch = arches[0];
+    const stairArchPost = this.navObstacles.find(obstacle => obstacle.type === 'rectangle'
+      && Math.abs((obstacle.bounds.minX + obstacle.bounds.maxX) / 2 - (stairArch[0] + 4)) < 1e-5
+      && Math.abs((obstacle.bounds.minZ + obstacle.bounds.maxZ) / 2 - stairArch[1]) < 1e-5);
+    const stairPost = stairArchPost?.bounds;
+    const postClearance = PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+    const stairPostUnion = stairPost ? { kind: 'polygon', points: [
+      [stairPost.minX - postClearance, stairPost.minZ - postClearance],
+      [stairPost.maxX + postClearance, stairPost.minZ - postClearance],
+      [stair2.maxX, stair2.minZ], [stair2.maxX, stair1.minZ],
+      [stair1.maxX, stair1.minZ], [stair1.maxX, stair1.maxZ],
+      [stair1.minX, stair1.maxZ], [stair1.minX, stair2.maxZ],
+      [stair2.minX, stair2.maxZ], [stair2.minX, stair2.minZ],
+      [stairPost.minX - postClearance, stair2.minZ],
+    ] } : stairUnion;
+    const platformArch = arches[1];
+    const platformArchPost = this.navObstacles.find(obstacle => obstacle.type === 'rectangle'
+      && Math.abs((obstacle.bounds.minX + obstacle.bounds.maxX) / 2 - (platformArch[0] - 4)) < 1e-5
+      && Math.abs((obstacle.bounds.minZ + obstacle.bounds.maxZ) / 2 - platformArch[1]) < 1e-5);
+    const lastPlatform = platforms[3];
+    const platform4 = platformCutoutBounds(lastPlatform);
+    const post = platformArchPost?.bounds;
+    const platformPostUnion = post ? { kind: 'polygon', points: [
+      [platform4.minX, platform4.minZ], [platform4.maxX, platform4.minZ],
+      [post.maxX + postClearance, post.minZ - postClearance], [post.maxX + postClearance, post.maxZ + postClearance],
+      [post.minX - postClearance, post.maxZ + postClearance], [post.minX - postClearance, platform4.maxZ],
+      [platform4.minX, platform4.maxZ],
+    ] } : { kind: 'rectangle', bounds: platformBounds(lastPlatform), clearance: postClearance };
+    const clearanceCutouts = lowPlatforms.filter(platform => platform !== platforms[0]
+      && platform !== platforms[1] && platform !== lastPlatform).map(platform => ({
+      kind: 'rectangle', clearance: PROCEDURAL_NAV_CLEARANCE.staticObstacle,
+      bounds: platformBounds(platform),
+    }));
+    const extraSurfaces = platforms.map((platform, index) => ({
+      id: `platform-${index + 1}`, type: 'elevated', bounds: platformBounds(platform),
+      edgeClearance: PROCEDURAL_NAV_CLEARANCE.elevatedEdge, height: platform.height,
+    }));
+    const extraDropBlockers = platforms.map((platform, index) => ({ id: `platform-blocker-${index + 1}`,
+      type: 'box', bounds: { ...platformBounds(platform), minY: platform.height - 0.5, maxY: platform.height } }));
+    const groundObstacleIds = this.navObstacles.filter(obstacle => obstacle.id !== stairArchPost?.id
+      && obstacle.id !== platformArchPost?.id)
+      .map(obstacle => obstacle.id);
+    this._buildProceduralNavigation({ additionalSurfaces: extraSurfaces,
+      additionalGroundCutouts: [...clearanceCutouts, stairPostUnion, platformPostUnion],
+      additionalDropBlockers: extraDropBlockers, groundObstacleIds });
   }
 }
 
@@ -1000,14 +1629,19 @@ export class ChallengeLevel6 extends ChallengeEnvironment {
   environment = 'sunsetStrong';
   build() {
     if (!this._begin()) return;
-    this._hill(0,-38,24,12,5,true);
-    this._hill(38,28,12,12,7);
-    for (const [x,z] of [[-30,-20], [30,-18], [-26,28]]) {
+    const hills = [
+      { x: 0, z: -38, w: 24, d: 12, height: 5, accessible: true },
+      { x: 38, z: 28, w: 12, d: 12, height: 7, accessible: false },
+    ];
+    const towerGroups = [[-30,-20], [30,-18], [-26,28]];
+    hills.forEach(hill => this._hill(hill.x, hill.z, hill.w, hill.d, hill.height, hill.accessible));
+    for (const [x,z] of towerGroups) {
       this._tower('cube',x-4,z,2,18,3);
       this._tower('cylinder',x+3,z+2,1.7,12,0);
       this._tower('cone',x,z-4,2.2,22,1);
     }
     this._finish([[-45,-35], [-44,38], [46,-36], [48,38]]);
+    this._buildProceduralNavigation({ mergeOverlappingObstacles: true });
   }
 }
 
@@ -1015,15 +1649,35 @@ export class ChallengeLevel7 extends ChallengeEnvironment {
   environment = 'night';
   build() {
     if (!this._begin()) return;
-    this._hill(-34,-32,16,14,4,true);
-    this._hill(34,30,14,12,5);
-    this._arch(28,-24,10,4);
-    this._tower('cube',-30,20,4,12,3);
-    this._tower('cube',-23,20,3,7,0);
-    this._tower('cube',-34,28,5,4,1);
-    this._tower('cube',35,-20,3,6,2);
-    this._platform(22,22,1.25,0);
+    const hills = [
+      { x: -34, z: -32, w: 16, d: 14, height: 4, accessible: true },
+      { x: 34, z: 30, w: 14, d: 12, height: 5, accessible: false },
+    ];
+    const arch = { x: 28, z: -24, height: 10, color: 4 };
+    const towers = [
+      { kind: 'cube', x: -30, z: 20, width: 4, depth: 4, height: 12, color: 3 },
+      { kind: 'cube', x: -23, z: 20, width: 3, depth: 3, height: 7, color: 0 },
+      { kind: 'cube', x: -34, z: 28, width: 5, depth: 5, height: 4, color: 1 },
+      { kind: 'cube', x: 35, z: -20, width: 3, depth: 3, height: 6, color: 2 },
+    ];
+    const platform = { x: 22, z: 22, width: 4, depth: 4, height: 1.25, color: 0 };
+    hills.forEach(hill => this._hill(hill.x, hill.z, hill.w, hill.d, hill.height, hill.accessible));
+    this._arch(arch.x, arch.z, arch.height, arch.color);
+    towers.forEach(tower => this._tower(tower.kind, tower.x, tower.z, tower.width,
+      tower.height, tower.color, tower.depth));
+    this._platform(platform.x, platform.z, platform.height, platform.color, platform.width, platform.depth);
     this._finish([[-48,-42], [-45,36], [44,-36], [48,38]]);
+    const platformBounds = { minX: platform.x - platform.width / 2, maxX: platform.x + platform.width / 2,
+      minZ: platform.z - platform.depth / 2, maxZ: platform.z + platform.depth / 2 };
+    this._buildProceduralNavigation({
+      additionalSurfaces: [{ id: 'platform', type: 'elevated', bounds: platformBounds,
+        edgeClearance: PROCEDURAL_NAV_CLEARANCE.elevatedEdge, height: platform.height }],
+      additionalGroundCutouts: [{ kind: 'rectangle', clearance: PROCEDURAL_NAV_CLEARANCE.staticObstacle,
+        bounds: platformBounds }],
+      additionalDropBlockers: [{ id: 'platform-blocker', type: 'box', bounds: {
+        ...platformBounds, minY: platform.height - 0.5, maxY: platform.height,
+      } }],
+    });
   }
 }
 
@@ -1031,14 +1685,19 @@ export class ChallengeLevel8 extends ChallengeEnvironment {
   environment = 'night';
   build() {
     if (!this._begin()) return;
-    this._hill(-36,0,12,22,4,true);
-    this._hill(0,-40,20,10,6);
-    for (const [x,z] of [[-26,28], [28,22], [30,-24]]) {
+    const hills = [
+      { x: -36, z: 0, w: 12, d: 22, height: 4, accessible: true },
+      { x: 0, z: -40, w: 20, d: 10, height: 6, accessible: false },
+    ];
+    const towerGroups = [[-26,28], [28,22], [30,-24]];
+    hills.forEach(hill => this._hill(hill.x, hill.z, hill.w, hill.d, hill.height, hill.accessible));
+    for (const [x,z] of towerGroups) {
       this._tower('cylinder',x-4,z,2,10,0);
       this._tower('cylinder',x+3,z+3,2.5,17,3);
       this._tower('cylinder',x+3,z-4,1.5,7,1);
     }
     this._finish([[-48,-28], [-44,40], [45,38], [46,-38]]);
+    this._buildProceduralNavigation();
   }
 }
 
@@ -1046,17 +1705,57 @@ export class ChallengeLevel9 extends ChallengeEnvironment {
   environment = 'night';
   build() {
     if (!this._begin()) return;
-    this._hill(-28,26,20,16,5,true);
-    this._hill(32,-32,14,14,7);
+    const hills = [
+      { x: -28, z: 26, w: 20, d: 16, height: 5, accessible: true },
+      { x: 32, z: -32, w: 14, d: 14, height: 7, accessible: false },
+    ];
+    hills.forEach(hill => this._hill(hill.x, hill.z, hill.w, hill.d, hill.height, hill.accessible));
     this._arch(-28,-26,12,0);
     this._tower('cube',-38,-22,3,17,3);
     this._tower('cone',24,24,3,18,1);
     this._tower('cone',32,30,2,12,2);
     this._tower('cylinder',36,-12,2.5,16,4);
     this._tower('cylinder',44,-18,2,10,0);
-    this._platform(-18,15,1,0);
-    this._platform(-23,17,2,1);
-    this._platform(-28,19,3,0);
+    const platforms = [
+      { x: -18, z: 15, height: 1, color: 0, width: 4, depth: 4 },
+      { x: -23, z: 17, height: 2, color: 1, width: 4, depth: 4 },
+      { x: -28, z: 19, height: 3, color: 0, width: 4, depth: 4 },
+    ];
+    platforms.forEach(platform => this._platform(platform.x, platform.z, platform.height,
+      platform.color, platform.width, platform.depth));
     this._finish([[-46,-38], [-44,42], [46,40], [48,-40]]);
+    const bounds = platform => ({ minX: platform.x - platform.width / 2, maxX: platform.x + platform.width / 2,
+      minZ: platform.z - platform.depth / 2, maxZ: platform.z + platform.depth / 2 });
+    const low = platforms.filter(platform => platform.height - 0.5
+      < DRONE_CONFIG.hoverHeight + PROCEDURAL_NAV_DROP_LINKS.agentRadius);
+    const clearance = PROCEDURAL_NAV_CLEARANCE.staticObstacle;
+    const expanded = low.map(platform => {
+      const box = bounds(platform);
+      return { minX: box.minX - clearance, maxX: box.maxX + clearance,
+        minZ: box.minZ - clearance, maxZ: box.maxZ + clearance };
+    });
+    const firstHill = this.hills[0];
+    const hillCut = { minX: firstHill.x - firstHill.w / 2 - PROCEDURAL_NAV_CLEARANCE.elevatedEdge,
+      maxX: firstHill.x + firstHill.w / 2 + PROCEDURAL_NAV_CLEARANCE.elevatedEdge,
+      minZ: firstHill.z - firstHill.d / 2 - PROCEDURAL_NAV_CLEARANCE.elevatedEdge,
+      maxZ: firstHill.z + firstHill.d / 2 + PROCEDURAL_NAV_CLEARANCE.elevatedEdge };
+    const stairCutouts = expanded.length >= 2 ? [{ kind: 'polygon', points: [
+      [expanded[0].minX, expanded[0].minZ], [expanded[0].maxX, expanded[0].minZ],
+      [expanded[0].maxX, hillCut.minZ], [hillCut.maxX, hillCut.minZ],
+      [hillCut.maxX, hillCut.maxZ], [hillCut.minX, hillCut.maxZ],
+      [hillCut.minX, hillCut.minZ], [expanded[1].minX, hillCut.minZ],
+      [expanded[1].minX, expanded[1].minZ], [expanded[0].minX, expanded[1].minZ],
+    ] }] : expanded.map(box => ({ kind: 'rectangle', bounds: box }));
+    const groundHillCutouts = this.hills.map(hill => ({ kind: 'rectangle', clearance: PROCEDURAL_NAV_CLEARANCE.elevatedEdge,
+      bounds: { minX: hill.x - hill.w / 2, maxX: hill.x + hill.w / 2,
+        minZ: hill.z - hill.d / 2, maxZ: hill.z + hill.d / 2 } }));
+    groundHillCutouts[0] = stairCutouts[0];
+    this._buildProceduralNavigation({
+      additionalSurfaces: [],
+      hillGroundCutouts: groundHillCutouts,
+      additionalDropBlockers: platforms.map((platform, index) => ({ id: `platform-${index + 1}-blocker`,
+        type: 'box', bounds: { ...bounds(platform), minY: platform.height - 0.25, maxY: platform.height } })),
+    });
   }
 }
+

@@ -22,6 +22,7 @@ export const PROCEDURAL_NAV_DROP_LINKS = Object.freeze({
   traversalCostMultiplier: 1.35,
   traversalBaseCost: 0.5,
   maxLinks: 32,
+  sourceSurfaceTypes: Object.freeze(['elevated']),
 });
 
 const TAU = Math.PI * 2;

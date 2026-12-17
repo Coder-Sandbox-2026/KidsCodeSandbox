@@ -8,7 +8,9 @@
     "dev": "vite",
     "build": "vite build && node scripts/inline-build.js",
     "preview": "vite preview",
-    "test": "node --test --test-concurrency=1 src/challenges/SuccessSequence.test.js src/challenges/challenges.test.js src/api/GoldStar.test.js src/editor/goldStarMetadata.test.js src/engine/playerSettings.test.js src/engine/collisionMeshes.test.js src/engine/importedShadows.test.js src/engine/InteractionSystem.test.js src/engine/ChallengeLevel13.test.js src/editor/codeCoach.test.js src/editor/completionEngine.test.js src/editor/autocompleteTypes.test.js src/editor/hoverDocs.test.js src/settings/appSettings.test.js src/engine/RunLifecycle.test.js src/engine/runIsolation.test.js src/engine/DroneA.test.js src/engine/DroneController.collision.dev.test.js src/engine/DroneController.injured.dev.test.js src/engine/DroneController.multi.dev.test.js src/engine/DroneController.vertical.dev.test.js src/engine/StudentDroneManager.test.js src/engine/PlayerCaughtSequence.test.js src/engine/PlayerDetection.test.js src/engine/explosionBlast.test.js src/engine/VFXManager.test.js src/engine/CharacterCollisionSystem.test.js"
+    "build:thunderbolt": "node scripts/build-thunderbolt.mjs",
+    "export:level15": "node scripts/export-level15.mjs",
+    "test": "node --test --test-concurrency=1 src/challenges/SuccessSequence.test.js src/challenges/challenges.test.js src/api/GoldStar.test.js src/api/HorseApi.test.js src/editor/goldStarMetadata.test.js src/engine/playerSettings.test.js src/engine/collisionMeshes.test.js src/engine/importedShadows.test.js src/engine/InteractionSystem.test.js src/engine/ChallengeLevel2.navigation.test.js src/engine/ChallengeLevel3.navigation.test.js src/engine/ChallengeLevels4to7.navigation.test.js src/engine/ChallengeLevels8to15.navigation.test.js src/engine/ChallengeLevel13.test.js src/editor/codeCoach.test.js src/editor/completionEngine.test.js src/editor/autocompleteTypes.test.js src/editor/hoverDocs.test.js src/settings/appSettings.test.js src/engine/RunLifecycle.test.js src/engine/runIsolation.test.js src/engine/DroneA.test.js src/engine/DroneHeadTracking.test.js src/engine/DroneLaserSystem.test.js src/engine/DroneController.collision.dev.test.js src/engine/DroneController.injured.dev.test.js src/engine/DroneController.multi.dev.test.js src/engine/DroneController.vertical.dev.test.js src/engine/StudentNPCRegistry.test.js src/engine/StudentDroneManager.test.js src/engine/PatrolIdleScheduler.test.js src/engine/StudentHorseManager.test.js src/engine/HorseModelLoader.test.js src/engine/PlayerCaughtSequence.test.js src/engine/PlayerDetection.test.js src/engine/explosionBlast.test.js src/engine/VFXManager.test.js src/engine/CharacterCollisionSystem.test.js"
   },
   "keywords": [],
   "author": "",
@@ -20,6 +22,7 @@
     "three": "^0.185.1"
   },
   "devDependencies": {
+    "esbuild": "^0.25.12",
     "vite": "^6.4.3",
     "vite-plugin-singlefile": "^2.3.3"
   }

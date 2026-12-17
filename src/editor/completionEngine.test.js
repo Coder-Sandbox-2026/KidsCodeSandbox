@@ -286,6 +286,9 @@ test('placement templates omit position but position remains a valid option', ()
   const drone = API_DOCS.find(item => item.label === 'createDrone');
   assert.match(buildCompletion(drone, { level: 'guided' }).insertText, /position\s*:/);
   assert.ok(optionContext('createDrone({ pos', API_DOCS, PLAYER_DOCS).some(p => p.name === 'position'));
+  const horse = API_DOCS.find(item => item.label === 'createHorse');
+  assert.match(buildCompletion(horse, { level: 'guided' }).insertText, /^createHorse\(\);?$/);
+  assert.ok(!optionContext('createHorse({ sc', API_DOCS, PLAYER_DOCS).some(p => p.name === 'scale'));
 });
 
 function completionProvider(options = {}) {

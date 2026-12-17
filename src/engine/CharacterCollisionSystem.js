@@ -48,7 +48,11 @@ export class CharacterCollisionSystem {
   constructor(physics) {
     this.physics = physics;
     this.characters = new Map();
+    this._targetGroups = new Map();
+    this._characterColliderHandles = new Set();
     this._grid = new Map();
+    this._approachGrid = new Map();
+    this._maxCharacterRadius = 0;
     this._frameId = 0;
     this.diagnosticsEnabled = false;
     this._diagnosticScratch = [];
@@ -63,6 +67,8 @@ export class CharacterCollisionSystem {
     autonomous = false,
     canYield = false,
     identifier = null,
+    radius = null,
+    halfHeight = null,
   } = {}) {
     if (!body || !collider) return null;
     const key = id ?? `character-${collider.handle ?? this.characters.size}`;
@@ -78,8 +84,8 @@ export class CharacterCollisionSystem {
       priority: Number(priority) || 0,
       autonomous: Boolean(autonomous),
       canYield: Boolean(canYield),
-      radius: bounds.radius,
-      halfHeight: bounds.halfHeight,
+      radius: Math.max(0.05, Number(radius) || bounds.radius),
+      halfHeight: Math.max(0.05, Number(halfHeight) || bounds.halfHeight),
       framePosition: new THREE.Vector3(),
       velocity: new THREE.Vector3(),
       frameVelocity: new THREE.Vector3(),
@@ -94,12 +100,17 @@ export class CharacterCollisionSystem {
       targetKey: null,
       approachTarget: new THREE.Vector3(),
       approachPosition: null,
+      approachNearby: [],
+      approachSeen: new Set(),
       disposed: false,
     };
     colliderPosition(collider, record.framePosition);
     record.frameVelocity.copy(record.velocity);
     this.characters.set(key, record);
+    this._maxCharacterRadius = Math.max(this._maxCharacterRadius, record.radius);
+    if (collider.handle !== undefined) this._characterColliderHandles.add(collider.handle);
     this._insertGridRecord(record);
+    this._insertApproachRecord(record);
     return record;
   }
 
@@ -108,24 +119,44 @@ export class CharacterCollisionSystem {
       ? recordOrId
       : this.characters.get(recordOrId);
     if (!record) return false;
+    this.setTarget(record, null);
     this.releaseApproachDestination(record);
     record.disposed = true;
     this.characters.delete(record.id);
+    if (record.collider?.handle !== undefined) this._characterColliderHandles.delete(record.collider.handle);
+    if (record.radius >= this._maxCharacterRadius) {
+      this._maxCharacterRadius = 0;
+      for (const candidate of this.characters.values()) {
+        this._maxCharacterRadius = Math.max(this._maxCharacterRadius, candidate.radius);
+      }
+    }
     return true;
+  }
+
+  isCharacterCollider(collider) {
+    if (!collider) return false;
+    if (this._characterColliderHandles.has(collider.handle)) return true;
+    const body = collider.parent?.();
+    return Boolean(body?._isGroundNPC || body?._isCharacterNPC);
   }
 
   beginFrame() {
     this._frameId++;
     this._grid.clear();
+    this._approachGrid.clear();
     for (const record of this.characters.values()) {
       if (!record.collider || !record.body) continue;
       colliderPosition(record.collider, record.framePosition);
-      record.frameVelocity.copy(record.velocity);
+      if (bodyIsDynamic(record.body) && record.body.linvel) {
+        const velocity = record.body.linvel();
+        record.frameVelocity.set(velocity.x, velocity.y, velocity.z);
+      } else record.frameVelocity.copy(record.velocity);
       record.candidates = 0;
       record.avoidance = false;
       record.yielding = false;
       record.blockage = null;
       this._insertGridRecord(record);
+      this._insertApproachRecord(record);
     }
   }
 
@@ -138,6 +169,51 @@ export class CharacterCollisionSystem {
     let records = this._grid.get(key);
     if (!records) this._grid.set(key, records = []);
     records.push(record);
+  }
+
+  _insertApproachRecord(record) {
+    if (!record.approachPosition) return;
+    const key = cellKey(record.approachPosition.x, record.approachPosition.z);
+    let records = this._approachGrid.get(key);
+    if (!records) this._approachGrid.set(key, records = []);
+    records.push(record);
+  }
+
+  _removeApproachRecord(record) {
+    if (!record?.approachPosition) return;
+    const key = cellKey(record.approachPosition.x, record.approachPosition.z);
+    const records = this._approachGrid.get(key);
+    if (!records) return;
+    const index = records.indexOf(record);
+    if (index >= 0) records.splice(index, 1);
+    if (!records.length) this._approachGrid.delete(key);
+  }
+
+  _nearbyApproachOccupants(record, point, radius) {
+    const found = record.approachNearby;
+    found.length = 0;
+    const seen = record.approachSeen;
+    seen.clear();
+    const minX = Math.floor((point.x - radius) / CELL_SIZE);
+    const maxX = Math.floor((point.x + radius) / CELL_SIZE);
+    const minZ = Math.floor((point.z - radius) / CELL_SIZE);
+    const maxZ = Math.floor((point.z + radius) / CELL_SIZE);
+    const grids = [this._grid, this._approachGrid];
+    for (let x = minX; x <= maxX; x++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        const key = `${x},${z}`;
+        for (const grid of grids) {
+          const records = grid.get(key);
+          if (!records) continue;
+          for (const candidate of records) {
+            if (candidate === record || candidate.disposed || seen.has(candidate)) continue;
+            seen.add(candidate);
+            found.push(candidate);
+          }
+        }
+      }
+    }
+    return found;
   }
 
   _nearby(record, radius) {
@@ -166,28 +242,13 @@ export class CharacterCollisionSystem {
     trackVelocity = true,
     navigationManager = null,
     navigationPosition = null,
+    allowNavMeshDeparture = false,
   } = {}) {
     if (!record || !controller || !requested) return null;
-    record.intended.set(requested.x, requested.y ?? 0, requested.z);
-    record.adjusted.copy(record.intended);
-    record.avoidance = false;
-    record.yielding = false;
     const dynamic = bodyIsDynamic(record.body);
-
-    if (avoidance && !dynamic && dt > 0) {
-      this._adjustForNearbyCharacters(record, dt);
-      if (record.avoidance && navigationManager?.isPositionNavigable && navigationPosition) {
-        const candidate = navigationPosition(record.adjusted);
-        if (candidate && !navigationManager.isPositionNavigable(candidate)) {
-          record.adjusted.copy(record.intended);
-          record.avoidance = false;
-          record.yielding = true;
-          record.blockage = 'avoidance would leave NavMesh';
-        }
-      }
-    } else {
-      record.candidates = this._nearby(record, 2.4 + record.radius + record.intended.length()).length;
-    }
+    this.adjustMovementIntent(record, requested, {
+      dt, avoidance: avoidance && !dynamic, navigationManager, navigationPosition, allowNavMeshDeparture,
+    });
 
     const movement = { x: record.adjusted.x, y: record.adjusted.y, z: record.adjusted.z };
     controller.computeColliderMovement(
@@ -221,6 +282,41 @@ export class CharacterCollisionSystem {
     };
   }
 
+  /** Adjust a registered character's intended displacement without taking over its locomotion. */
+  adjustMovementIntent(record, requested, {
+    dt = 0,
+    avoidance = true,
+    navigationManager = null,
+    navigationPosition = null,
+    allowNavMeshDeparture = false,
+  } = {}) {
+    if (!record || !requested) return null;
+    record.intended.set(requested.x, requested.y ?? 0, requested.z);
+    record.adjusted.copy(record.intended);
+    record.avoidance = false;
+    record.yielding = false;
+    record.blockage = null;
+    if (avoidance && dt > 0) {
+      this._adjustForNearbyCharacters(record, dt);
+      if (!allowNavMeshDeparture && record.avoidance && navigationManager?.isPositionNavigable && navigationPosition) {
+        const candidate = navigationPosition(record.adjusted);
+        if (candidate && !navigationManager.isPositionNavigable(candidate)) {
+          record.adjusted.copy(record.intended);
+          record.avoidance = false;
+          record.yielding = true;
+          record.blockage = 'avoidance would leave NavMesh';
+        }
+      }
+    } else record.candidates = this._nearby(record, 2.4 + record.radius + record.intended.length()).length;
+    return {
+      movement: record.adjusted,
+      avoidance: record.avoidance,
+      yielding: record.yielding,
+      blockage: record.blockage,
+      candidateCount: record.candidates,
+    };
+  }
+
   _adjustForNearbyCharacters(record, dt) {
     const desired = record.intended;
     const horizontalSpeed = Math.hypot(desired.x, desired.z) / dt;
@@ -249,9 +345,8 @@ export class CharacterCollisionSystem {
       if (distance <= 1e-6) distance = 0;
       const clearance = record.radius + other.radius
         + Math.min(0.24, Math.min(record.radius, other.radius) * 0.22);
-      const otherDynamic = bodyIsDynamic(other.body);
-      const otherVelocityX = otherDynamic ? 0 : other.frameVelocity.x;
-      const otherVelocityZ = otherDynamic ? 0 : other.frameVelocity.z;
+      const otherVelocityX = other.frameVelocity.x;
+      const otherVelocityZ = other.frameVelocity.z;
       const closingSpeed = -((selfVelocityX - otherVelocityX) * nx
         + (selfVelocityZ - otherVelocityZ) * nz);
       const predictedDistance = distance - Math.max(0, closingSpeed) * AVOIDANCE_LOOKAHEAD;
@@ -298,12 +393,23 @@ export class CharacterCollisionSystem {
 
   setTarget(record, targetKey) {
     if (!record || record.targetKey === targetKey) return;
+    if (record.targetKey) {
+      const previous = this._targetGroups.get(record.targetKey);
+      previous?.delete(record);
+      if (previous?.size === 0) this._targetGroups.delete(record.targetKey);
+    }
     record.targetKey = targetKey ?? null;
+    if (record.targetKey) {
+      let group = this._targetGroups.get(record.targetKey);
+      if (!group) this._targetGroups.set(record.targetKey, group = new Set());
+      group.add(record);
+    }
     this.releaseApproachDestination(record);
   }
 
   releaseApproachDestination(record) {
     if (!record) return false;
+    this._removeApproachRecord(record);
     record.approachPosition = null;
     record.approachTarget.set(0, 0, 0);
     return true;
@@ -311,8 +417,10 @@ export class CharacterCollisionSystem {
 
   reserveApproachPosition(record, targetPosition, position) {
     if (!record || !targetPosition?.isVector3 || !position?.isVector3) return false;
+    this._removeApproachRecord(record);
     record.approachTarget.copy(targetPosition);
     record.approachPosition = position.clone();
+    this._insertApproachRecord(record);
     return true;
   }
 
@@ -331,10 +439,10 @@ export class CharacterCollisionSystem {
       return targetPosition?.clone?.() ?? null;
     }
     this.setTarget(record, targetKey);
-    const peers = [...this.characters.values()].filter(candidate => candidate !== record
-      && candidate.targetKey === targetKey && !candidate.disposed);
-    if (!peers.length) {
-      record.approachPosition = null;
+    const peers = this._targetGroups.get(targetKey);
+    const peerCount = (peers?.size ?? 0) - (peers?.has(record) ? 1 : 0);
+    if (peerCount <= 0) {
+      this.releaseApproachDestination(record);
       record.approachTarget.copy(targetPosition);
       return targetPosition.clone();
     }
@@ -346,7 +454,7 @@ export class CharacterCollisionSystem {
       return record.approachPosition.clone();
     }
 
-    const count = Math.max(16, Math.min(32, (peers.length + 1) * 3));
+    const count = Math.max(16, Math.min(32, (peerCount + 1) * 3));
     const minimumRadius = Math.max(0.5, Math.max(0, preferredDistance) + 0.1);
     const maximumRadius = Math.max(minimumRadius, Math.min(
       Math.max(preferredDistance, resumeDistance) - 0.1,
@@ -386,8 +494,8 @@ export class CharacterCollisionSystem {
       if (navigationManager.isPositionNavigable?.(point) === false) continue;
 
       let crowdPenalty = 0;
-      for (const occupant of this.characters.values()) {
-        if (occupant === record || occupant.disposed) continue;
+      for (const occupant of this._nearbyApproachOccupants(record, point,
+        record.radius + this._maxCharacterRadius + 0.5)) {
         const clearance = record.radius + occupant.radius
           + Math.min(0.24, Math.min(record.radius, occupant.radius) * 0.65);
         const moving = Math.hypot(occupant.frameVelocity.x, occupant.frameVelocity.z) > 0.1;
@@ -409,8 +517,10 @@ export class CharacterCollisionSystem {
       const routeZ = point.z - origin.z;
       const routeLengthSq = routeX * routeX + routeZ * routeZ;
       if (routeLengthSq > 1e-8) {
-        for (const occupant of this.characters.values()) {
-          if (occupant === record || occupant.disposed
+        const routeOccupants = this._nearbyApproachOccupants(record, origin,
+          Math.sqrt(routeLengthSq) + record.radius + this._maxCharacterRadius + 0.6);
+        for (const occupant of routeOccupants) {
+          if (occupant.disposed
             || Math.hypot(occupant.frameVelocity.x, occupant.frameVelocity.z) > 0.1
             || Math.abs(point.y - occupant.framePosition.y)
               > record.halfHeight + occupant.halfHeight + 0.15) continue;
@@ -464,10 +574,13 @@ export class CharacterCollisionSystem {
           const segmentLength = start.distanceTo(end);
           routeCost += segmentLength;
           const samples = Math.min(8, Math.max(1, Math.ceil(segmentLength / 0.5)));
+          const routeRadius = Math.hypot(end.x - start.x, end.z - start.z)
+            + record.radius + this._maxCharacterRadius + 0.6;
+          const routeOccupants = this._nearbyApproachOccupants(record, start, routeRadius);
           for (let sample = 1; sample <= samples; sample++) {
             const point = start.clone().lerp(end, sample / samples);
-            for (const occupant of this.characters.values()) {
-              if (occupant === record || occupant.disposed
+            for (const occupant of routeOccupants) {
+              if (occupant.disposed
                 || Math.hypot(occupant.frameVelocity.x, occupant.frameVelocity.z) > 0.1
                 || Math.abs(point.y - occupant.framePosition.y)
                   > record.halfHeight + occupant.halfHeight + 0.15) continue;
@@ -494,14 +607,14 @@ export class CharacterCollisionSystem {
       this.releaseApproachDestination(record);
       return targetPosition.clone();
     }
-    record.approachTarget.copy(targetPosition);
-    record.approachPosition = best;
+    this.reserveApproachPosition(record, targetPosition, best);
     return best.clone();
   }
 
   _approachPositionAvailable(record, point) {
-    for (const occupant of this.characters.values()) {
-      if (occupant === record || occupant.disposed) continue;
+    const nearby = this._nearbyApproachOccupants(record, point,
+      record.radius + this._maxCharacterRadius + 0.24);
+    for (const occupant of nearby) {
       const clearance = record.radius + occupant.radius
         + Math.min(0.24, Math.min(record.radius, occupant.radius) * 0.65);
       const occupiedPoints = [];
@@ -550,6 +663,9 @@ export class CharacterCollisionSystem {
   clear() {
     for (const record of this.characters.values()) record.disposed = true;
     this.characters.clear();
+    this._targetGroups.clear();
+    this._characterColliderHandles.clear();
     this._grid.clear();
+    this._approachGrid.clear();
   }
 }

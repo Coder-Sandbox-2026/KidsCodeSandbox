@@ -44,7 +44,11 @@ test('student Drone handles validate independent settings and enforce a separate
   assert.equal(first.movementMode, 'wander');
   first.followWaypoint(patrol);
   assert.equal(first.movementMode, 'waypoint');
-  assert.equal(first.followWaypoint(patrol), first, 'reassigning the same route leaves the handle usable');
+  const controller = manager.instances.get(first.id).controller;
+  assert.equal(controller.studentWaypointIdle.frequency, 0);
+  assert.equal(first.followWaypoint(patrol, 100), first, 'reassigning the same route leaves the handle usable');
+  assert.equal(controller.studentWaypointIdle.frequency, 100);
+  assert.throws(() => first.followWaypoint(patrol, 'often'), /idleFrequency/);
   assert.throws(() => { first.movementMode = 'wander'; }, TypeError, 'movement mode is read-only');
   assert.throws(() => second.followWaypoint({ ...patrol, manager: {} }), /active waypoint system/);
   first.wander();

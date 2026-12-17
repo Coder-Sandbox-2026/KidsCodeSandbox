@@ -305,6 +305,7 @@ export class GameAPI {
         if (drone) report('createDrone');
         return studentObject(drone);
       },
+      createHorse: wrapCreate(options => engine.studentHorses?.create(options) ?? null, 'createHorse'),
       ...(DEBUG_GOLD_STAR_ENABLED ? {
         createGoldStar: wrapCreate(this.models.createGoldStar),
       } : {}),

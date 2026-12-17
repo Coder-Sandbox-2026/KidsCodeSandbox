@@ -62,6 +62,26 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test('pause and resume retain student callbacks and active gameplay effects', async t => {
+  const h = await harness(t);
+  const callback = () => {};
+  let clearedEffects = 0;
+  h.engine.userUpdateCallbacks.push(callback);
+  h.engine.vfx.clear = () => { clearedEffects++; };
+  h.engine._animId = 1;
+
+  h.engine.pause();
+  assert.equal(h.engine.running, false);
+  assert.deepEqual(h.engine.userUpdateCallbacks, [callback]);
+  assert.equal(clearedEffects, 0);
+
+  h.engine._loop = () => {};
+  h.engine.resume();
+  assert.equal(h.engine.running, true);
+  assert.deepEqual(h.engine.userUpdateCallbacks, [callback]);
+  assert.equal(clearedEffects, 0);
+});
+
 const flushAsyncWork = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
 function makeTornadoRuntime(scene, init = async () => {}) {

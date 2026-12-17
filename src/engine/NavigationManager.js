@@ -82,6 +82,7 @@ export class NavigationManager {
     this.proceduralStats = root?.userData?.proceduralNavigationStats ?? null;
     this.dropLinkRejectedCount = 0;
     this.dropLinkCandidateCount = 0;
+    this.dropLinkStatsByCategory = {};
     this._build();
     if (debug) this.setDebugEnabled(true);
   }
@@ -123,7 +124,8 @@ export class NavigationManager {
         const [a, b, c] = vertices;
         if (Math.abs(b.clone().sub(a).cross(c.clone().sub(a)).length()) <= EPSILON) continue;
         const triangle = { a, b, c, center: a.clone().add(b).add(c).multiplyScalar(1 / 3),
-          surfaceName: mesh.name, surfaceType: mesh.userData?.navSurfaceType ?? null, neighbors: [] };
+          surfaceName: mesh.name, surfaceType: mesh.userData?.navSurfaceType ?? null,
+          surfaceCategory: mesh.userData?.navSurfaceCategory ?? null, neighbors: [] };
         const triangleIndex = this.triangles.push(triangle) - 1;
         for (const [start, end] of [[a, b], [b, c], [c, a]]) {
           const key = edgeKey(start, end);
@@ -164,22 +166,54 @@ export class NavigationManager {
     let outwardDistance = config.agentRadius + config.departureClearance;
     for (const blocker of this.dropBlockers) {
       const bounds = blocker.bounds;
+      if (start.y < (bounds?.minY ?? -Infinity) - 0.015
+        || start.y > (bounds?.maxY ?? Infinity) + 0.015) continue;
       if (!bounds || !this._insideBlockerXZ(start, bounds)) continue;
       const exits = [];
-      if (outward.x > EPSILON) exits.push((bounds.maxX - start.x) / outward.x);
-      else if (outward.x < -EPSILON) exits.push((bounds.minX - start.x) / outward.x);
-      if (outward.z > EPSILON) exits.push((bounds.maxZ - start.z) / outward.z);
-      else if (outward.z < -EPSILON) exits.push((bounds.minZ - start.z) / outward.z);
-      const positiveExits = exits.filter(value => value >= 0);
-      if (positiveExits.length) outwardDistance = Math.max(outwardDistance,
-        Math.min(...positiveExits) + config.agentRadius + config.departureClearance);
+      if (outward.x > EPSILON) exits.push({ distance: (bounds.maxX - start.x) / outward.x, normalComponent: outward.x });
+      else if (outward.x < -EPSILON) exits.push({ distance: (bounds.minX - start.x) / outward.x, normalComponent: -outward.x });
+      if (outward.z > EPSILON) exits.push({ distance: (bounds.maxZ - start.z) / outward.z, normalComponent: outward.z });
+      else if (outward.z < -EPSILON) exits.push({ distance: (bounds.minZ - start.z) / outward.z, normalComponent: -outward.z });
+      const firstExit = exits.filter(exit => exit.distance >= 0).sort((a, b) => a.distance - b.distance)[0];
+      if (firstExit) {
+        const normalClearance = config.agentRadius + config.departureClearance;
+        outwardDistance = Math.max(outwardDistance,
+          firstExit.distance + normalClearance / Math.max(EPSILON, firstExit.normalComponent));
+      }
     }
     return new THREE.Vector3(start.x + outward.x * outwardDistance,
       start.y + config.launchLift, start.z + outward.z * outwardDistance);
   }
 
+  _physicalDepartureEdge(start, outward, surfaceCategory) {
+    let edge = null;
+    for (const blocker of this.dropBlockers) {
+      const bounds = blocker.bounds;
+      if (!bounds || blocker.surfaceCategory !== surfaceCategory
+        || start.y < (bounds.minY ?? -Infinity) - 0.015
+        || start.y > (bounds.maxY ?? Infinity) + 0.015
+        || !this._insideBlockerXZ(start, bounds)) continue;
+      const exits = [];
+      if (outward.x > EPSILON) exits.push({ distance: (bounds.maxX - start.x) / outward.x, normal: new THREE.Vector3(1, 0, 0) });
+      else if (outward.x < -EPSILON) exits.push({ distance: (bounds.minX - start.x) / outward.x, normal: new THREE.Vector3(-1, 0, 0) });
+      if (outward.z > EPSILON) exits.push({ distance: (bounds.maxZ - start.z) / outward.z, normal: new THREE.Vector3(0, 0, 1) });
+      else if (outward.z < -EPSILON) exits.push({ distance: (bounds.minZ - start.z) / outward.z, normal: new THREE.Vector3(0, 0, -1) });
+      const firstExit = exits.filter(value => value.distance >= 0).sort((a, b) => a.distance - b.distance)[0];
+      if (firstExit && (!edge || firstExit.distance < edge.distance)) edge = firstExit;
+    }
+    const distance = edge?.distance ?? 0;
+    return {
+      position: new THREE.Vector3(start.x + outward.x * distance, start.y, start.z + outward.z * distance),
+      normal: edge?.normal ?? outward.clone(),
+    };
+  }
+
   _dropPathClearsBlockers(start, departure, landing) {
     for (const blocker of this.dropBlockers) {
+      // A sloped ramp is used to move the departure point beyond its footprint,
+      // but its broad axis-aligned bounds are not a faithful flight-volume test.
+      // Once the departure is outside that footprint, the descent is clear of it.
+      if (blocker.departureOnly) continue;
       const bounds = blocker.bounds;
       if (!bounds) continue;
       const samples = 16;
@@ -190,7 +224,9 @@ export class NavigationManager {
           && point.y < (bounds.maxY ?? Infinity) - 0.015 && this._insideBlockerXZ(point, bounds)) return false;
       }
       // The vertical descent is outside the blocker footprint by agent clearance.
-      if (this._insideBlockerXZ(landing, bounds)) return false;
+      if (this._insideBlockerXZ(landing, bounds)
+        && landing.y >= (bounds.minY ?? -Infinity) - 0.015
+        && landing.y < (bounds.maxY ?? Infinity) - 0.015) return false;
     }
     return true;
   }
@@ -211,11 +247,13 @@ export class NavigationManager {
   _generateDownwardLinks() {
     const config = this.dropLinkConfig;
     const maxCandidates = Math.max(config.maxLinks, config.maxLinks * 4);
+    const sourceSurfaceTypes = new Set(config.sourceSurfaceTypes ?? ['elevated']);
+    const landingSurfaceTypes = new Set(config.landingSurfaceTypes ?? ['ground']);
     const sampled = new Set();
     const candidates = [];
     for (const edge of this.boundaryEdges ?? []) {
       const triangle = this.triangles[edge.triangle];
-      if (triangle.surfaceType !== 'elevated') continue;
+      if (!sourceSurfaceTypes.has(triangle.surfaceType)) continue;
       const length = edge.start.distanceTo(edge.end);
       if (length < Math.min(0.75, config.dropLinkSpacing * 0.5)) continue;
       const count = Math.max(1, Math.floor(length / config.dropLinkSpacing));
@@ -229,7 +267,8 @@ export class NavigationManager {
         const key = `${source.x.toFixed(1)}:${source.z.toFixed(1)}`;
         if (sampled.has(key)) continue;
         sampled.add(key);
-        candidates.push({ triangleIndex: edge.triangle, source, outward: outward.clone() });
+        candidates.push({ triangleIndex: edge.triangle, source, outward: outward.clone(),
+          surfaceCategory: triangle.surfaceCategory ?? triangle.surfaceType ?? 'elevated' });
         if (candidates.length >= maxCandidates) break;
       }
       if (candidates.length >= maxCandidates) break;
@@ -237,41 +276,78 @@ export class NavigationManager {
 
     for (const candidate of candidates) {
       this.dropLinkCandidateCount++;
+      const categoryStats = this.dropLinkStatsByCategory[candidate.surfaceCategory]
+        ??= { candidates: 0, accepted: 0, rejected: 0, rejectionReasons: {} };
+      categoryStats.candidates++;
       const sourceTriangle = this.triangles[candidate.triangleIndex];
       const sourcePosition = candidate.source;
       const departurePosition = this._departurePosition(sourcePosition, candidate.outward);
+      const physicalEdge = this._physicalDepartureEdge(sourcePosition, candidate.outward,
+        candidate.surfaceCategory);
       const nearby = this.getNearbyPoints(departurePosition, {
         maxVerticalDistance: config.maxDropHeight,
         maxHorizontalDistance: config.landingSearchDistance,
-        limit: 96,
+        limit: this.triangles.length,
       });
-      const landingCandidate = nearby.find(point => {
-        if (point.surfaceType !== 'ground' || point.position.y >= sourcePosition.y - 0.25) return false;
+      let sawLowerSurface = false, sawValidDropHeight = false, sawNavigableLanding = false;
+      let sawLandingClearance = false;
+      const validLandings = nearby.filter(point => {
+        if (!landingSurfaceTypes.has(point.surfaceType) || point.position.y >= sourcePosition.y - 0.25) return false;
+        sawLowerSurface = true;
         const dropHeight = sourcePosition.y - point.position.y;
         if (dropHeight > config.maxDropHeight || dropHeight <= 0) return false;
+        sawValidDropHeight = true;
         const destinationTriangle = this._findTriangle(point.position);
-        if (destinationTriangle < 0 || this.triangles[destinationTriangle].surfaceType !== 'ground') return false;
-        if (!this._landingHasClearance(point.position, 'ground')) return false;
+        if (destinationTriangle < 0 || !landingSurfaceTypes.has(this.triangles[destinationTriangle].surfaceType)) return false;
+        sawNavigableLanding = true;
+        if (!this._landingHasClearance(point.position, point.surfaceType)) return false;
+        sawLandingClearance = true;
         if (!this._dropPathClearsBlockers(sourcePosition, departurePosition, point.position)) return false;
         return true;
       });
+      // Pick the nearby safe landing with the lowest physical traversal cost.
+      // This lets a Drone drop to an intermediate platform when that is shorter
+      // than falling all the way to the ground.
+      const landingCandidate = validLandings.sort((a, b) => {
+        const cost = point => {
+          const height = sourcePosition.y - point.position.y;
+          return Math.hypot(departurePosition.x - point.position.x,
+            departurePosition.z - point.position.z)
+            + height * config.traversalCostMultiplier + config.traversalBaseCost;
+        };
+        return cost(a) - cost(b);
+      })[0];
       if (!landingCandidate || this.dropLinks.length >= config.maxLinks) {
         this.dropLinkRejectedCount++;
+        categoryStats.rejected++;
+        const reason = this.dropLinks.length >= config.maxLinks ? 'link-limit'
+          : !sawLowerSurface ? 'no-lower-surface-in-range'
+            : !sawValidDropHeight ? 'drop-height-filter'
+              : !sawNavigableLanding ? 'landing-not-on-navmesh'
+                : !sawLandingClearance ? 'landing-clearance' : 'blocked-trajectory';
+        categoryStats.rejectionReasons[reason] = (categoryStats.rejectionReasons[reason] ?? 0) + 1;
         continue;
       }
       const dropHeight = sourcePosition.y - landingCandidate.position.y;
       const horizontalDeparture = Math.hypot(departurePosition.x - sourcePosition.x,
         departurePosition.z - sourcePosition.z);
-      const traversalCost = horizontalDeparture + dropHeight * config.traversalCostMultiplier
+      const horizontalDescent = Math.hypot(landingCandidate.position.x - departurePosition.x,
+        landingCandidate.position.z - departurePosition.z);
+      const traversalCost = horizontalDeparture + horizontalDescent + dropHeight * config.traversalCostMultiplier
         + config.traversalBaseCost;
       const link = {
         id: `drop-${this.dropLinks.length + 1}`,
         fromTriangle: candidate.triangleIndex,
         toTriangle: this._findTriangle(landingCandidate.position),
         startPosition: sourcePosition.clone(),
+        physicalEdgePosition: physicalEdge.position,
+        physicalEdgeNormal: physicalEdge.normal,
         departurePosition: departurePosition.clone(),
         landingPosition: landingCandidate.position.clone(),
         destinationSurface: landingCandidate.surfaceName,
+        sourceSurfaceType: sourceTriangle.surfaceType,
+        destinationSurfaceType: landingCandidate.surfaceType,
+        sourceSurfaceCategory: candidate.surfaceCategory,
         sourceSurface: sourceTriangle.surfaceName,
         dropDistance: dropHeight,
         traversalType: 'DROP',
@@ -280,6 +356,7 @@ export class NavigationManager {
       };
       this.dropLinks.push(link);
       this.dropLinkById.set(link.id, link);
+      categoryStats.accepted++;
     }
     if (this.proceduralStats) {
       this.proceduralStats.dropLinkCandidateCount = this.dropLinkCandidateCount;
@@ -410,13 +487,27 @@ export class NavigationManager {
   /** Return nearby surface projections ordered by vertical then horizontal preference. */
   getNearbyPoints(point, { maxVerticalDistance = 3, maxHorizontalDistance = 0.75, limit = 32 } = {}) {
     if (!point || !this.triangles.length) return [];
+    const horizontalLimit = Math.max(0, Number(maxHorizontalDistance) || 0);
+    const cellSize = this._triangleGridCellSize;
+    const minX = Math.floor((point.x - horizontalLimit) / cellSize);
+    const maxX = Math.floor((point.x + horizontalLimit) / cellSize);
+    const minZ = Math.floor((point.z - horizontalLimit) / cellSize);
+    const maxZ = Math.floor((point.z + horizontalLimit) / cellSize);
+    const triangleCandidates = new Set();
+    for (let x = minX; x <= maxX; x++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        const bucket = this._triangleGrid.get(`${x}:${z}`);
+        if (bucket) for (const index of bucket) triangleCandidates.add(index);
+      }
+    }
     const candidates = new Map();
-    for (let index = 0; index < this.triangles.length; index++) {
+    for (const index of triangleCandidates) {
       const triangle = this.triangles[index];
       const resolved = closestPointOnTriangleXZ(point, triangle, Math.min(this.pointTolerance, 0.0001));
       const horizontalDistance = Math.hypot(resolved.x - point.x, resolved.z - point.z);
+      if (horizontalDistance > horizontalLimit) continue;
       const verticalDistance = Math.abs(resolved.y - point.y);
-      if (horizontalDistance > maxHorizontalDistance || verticalDistance > maxVerticalDistance) continue;
+      if (verticalDistance > maxVerticalDistance) continue;
       const key = `${resolved.x.toFixed(4)},${resolved.y.toFixed(4)},${resolved.z.toFixed(4)}`;
       const candidate = { position: resolved, horizontalDistance, verticalDistance,
         distance: resolved.distanceTo(point), triangleIndex: index,
@@ -430,26 +521,63 @@ export class NavigationManager {
       .slice(0, Math.max(1, limit));
   }
 
-  // A lightweight funnel/string-pull pass over portal midpoints. It only
-  // removes a portal when the direct segment remains inside the NavMesh, so
-  // it cannot cut through a hole while eliminating triangle-to-triangle
-  // zigzags.
-  _stringPullRoute(route) {
+  // Find a shorter visible polyline inside the selected corridor. Portal
+  // midpoints alone can force large detours around polygon corners, so include
+  // corridor vertices as visibility-graph candidates and validate every edge.
+  _stringPullRoute(route, triangleIndices = []) {
     if (route.length <= 2) return route;
-    const pulled = [route[0]];
-    let anchor = 0;
-    while (anchor < route.length - 1) {
-      let furthest = anchor + 1;
-      for (let candidate = route.length - 1; candidate > furthest; candidate--) {
-        if (this._isSegmentNavigable(route[anchor], route[candidate])) {
-          furthest = candidate;
-          break;
-        }
-      }
-      pulled.push(route[furthest]);
-      anchor = furthest;
+    const goal = route.length - 1;
+    const candidates = [];
+    const add = point => {
+      if (!candidates.some(existing => existing.distanceToSquared(point) < 1e-8)) candidates.push(point.clone());
+    };
+    route.forEach(add);
+    for (const index of triangleIndices) {
+      const triangle = this.triangles[index];
+      if (triangle) { add(triangle.a); add(triangle.b); add(triangle.c); }
+      if (candidates.length >= 96) break;
     }
-    return pulled;
+    const count = candidates.length;
+    const costs = Array(count).fill(Infinity), parents = Array(count).fill(-1), visited = new Set();
+    costs[0] = 0;
+    while (visited.size < count) {
+      let current = -1;
+      for (let index = 0; index < count; index++) {
+        if (!visited.has(index) && (current < 0 || costs[index] < costs[current])) current = index;
+      }
+      if (current < 0 || !Number.isFinite(costs[current]) || current === goal) break;
+      visited.add(current);
+      for (let next = 1; next < count; next++) {
+        if (visited.has(next) || next === current
+          || !this._isSegmentNavigable(candidates[current], candidates[next])) continue;
+        const cost = costs[current] + candidates[current].distanceTo(candidates[next]);
+        if (cost < costs[next]) { costs[next] = cost; parents[next] = current; }
+      }
+    }
+    if (!Number.isFinite(costs[goal])) return route;
+    const result = [];
+    for (let index = goal; index >= 0; index = parents[index]) {
+      result.push(candidates[index]);
+      if (index === 0) break;
+      if (parents[index] < 0) return route;
+    }
+    return result.reverse();
+  }
+
+  /**
+   * Waypoint paths prefer the shortest physical walk when an optional drop
+   * link is selected only because its traversal penalty makes its graph cost
+   * appear cheaper. Drops remain available when they produce a shorter route.
+   */
+  findWaypointPath(start, target, { allowDrops = true } = {}) {
+    const route = this.findPath(start, target, { allowDrops });
+    if (!route?.length || !allowDrops || !route.selectedDropLinks?.length) return route;
+    const walkingRoute = this.findPath(start, target);
+    if (!walkingRoute?.length) return route;
+    const distance = candidate => Number.isFinite(candidate.totalDistance)
+      ? candidate.totalDistance
+      : candidate.slice(1).reduce((sum, point, index) => sum + point.distanceTo(candidate[index]), 0);
+    return distance(walkingRoute) < distance(route) ? walkingRoute : route;
   }
 
   /** Return a world-space route, or null when the two positions are disconnected. */
@@ -469,7 +597,10 @@ export class NavigationManager {
     const open = new Set([startIndex]);
     const cameFrom = new Map();
     const cost = new Map([[startIndex, 0]]);
-    const estimate = index => this.triangles[index].center.distanceToSquared(this.triangles[targetIndex].center);
+    // Keep the A* heuristic in the same linear-distance units as edge costs.
+    // Edge costs are linear world distances; match them with an admissible
+    // Euclidean heuristic so long paths do not overvalue distant branches.
+    const estimate = index => this.triangles[index].center.distanceTo(this.triangles[targetIndex].center);
     const score = new Map([[startIndex, allowDrops ? 0 : estimate(startIndex)]]);
     while (open.size) {
       let current = null;
@@ -518,13 +649,14 @@ export class NavigationManager {
       if (!route.length || point.distanceToSquared(route.at(-1)) > 1e-8) route.push(point.clone());
     };
     let walking = [start.clone()];
+    let walkingTriangles = [startIndex];
     if (!startInside) walking.push(startInfo.point.clone());
     const flushWalking = () => {
       const compact = [walking[0]];
       for (let index = 1; index < walking.length; index++) {
         if (walking[index].distanceToSquared(compact.at(-1)) > 1e-8) compact.push(walking[index]);
       }
-      const pulled = this._stringPullRoute(compact);
+      const pulled = this._stringPullRoute(compact, walkingTriangles);
       const routeStart = route.length ? route.length - 1 : 0;
       for (const point of pulled) pushUnique(point);
       const routeEnd = route.length - 1;
@@ -534,6 +666,7 @@ export class NavigationManager {
     for (const edge of transitions) {
       if (edge.type === 'WALK') {
         walking.push(edge.portal);
+        walkingTriangles.push(edge.index);
         continue;
       }
       const drop = edge.dropLink;
@@ -548,8 +681,10 @@ export class NavigationManager {
         dropDistance: drop.dropDistance, destinationSurface: drop.destinationSurface,
         traversalCost: drop.traversalCost });
       walking = [drop.landingPosition.clone()];
+      walkingTriangles = [drop.toTriangle];
     }
     walking.push(targetInside ? target.clone() : targetInfo.point.clone());
+    walkingTriangles.push(targetIndex);
     flushWalking();
     if (!route.length) pushUnique(start);
     let distance = 0, estimatedCost = 0;
@@ -620,24 +755,41 @@ export class NavigationManager {
     if (enabled && !this.dropLinkDebugRoot && this.dropLinks.length && this.root?.parent) {
       const group = new THREE.Group();
       group.name = 'NavMesh_DropLinks_Debug';
-      const positions = [];
+      const positionsByCategory = new Map();
+      const physicalEdgePositions = [];
       for (const link of this.dropLinks) {
+        const positions = positionsByCategory.get(link.sourceSurfaceCategory)
+          ?? (positionsByCategory.set(link.sourceSurfaceCategory, []), positionsByCategory.get(link.sourceSurfaceCategory));
         positions.push(...link.startPosition.toArray(), ...link.departurePosition.toArray(),
           ...link.departurePosition.toArray(), ...link.landingPosition.toArray());
+        if (link.physicalEdgePosition) physicalEdgePositions.push(...link.startPosition.toArray(),
+          ...link.physicalEdgePosition.toArray());
       }
-      const lines = new THREE.LineSegments(
-        new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(positions, 3)),
-        new THREE.LineBasicMaterial({ color: 0xff8a24, depthTest: true, depthWrite: false }),
+      const colors = { ramp: 0xffa72b, platform: 0x26b5ff, bridge: 0xd56bff, elevated: 0x26b5ff };
+      for (const [category, positions] of positionsByCategory) {
+        const lines = new THREE.LineSegments(
+          new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(positions, 3)),
+          new THREE.LineBasicMaterial({ color: colors[category] ?? 0xff8a24, depthTest: true, depthWrite: false }),
+        );
+        lines.name = `NavMesh_DropLinks_${category}_DebugLines`;
+        lines.frustumCulled = false;
+        lines.raycast = () => {};
+        group.add(lines);
+      }
+      const physicalEdges = new THREE.LineSegments(
+        new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(physicalEdgePositions, 3)),
+        new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: true, depthWrite: false }),
       );
-      lines.name = 'NavMesh_DropLinks_DebugLines';
-      lines.frustumCulled = false;
-      lines.raycast = () => {};
-      group.add(lines);
+      physicalEdges.name = 'NavMesh_DropLinks_PhysicalEdges_DebugLines';
+      physicalEdges.frustumCulled = false;
+      physicalEdges.raycast = () => {};
+      group.add(physicalEdges);
       const geometry = new THREE.ConeGeometry(0.12, 0.30, 5);
-      const material = new THREE.MeshBasicMaterial({ color: 0xff8a24, depthTest: true, depthWrite: false });
       const direction = new THREE.Vector3(0, -1, 0);
       for (const link of this.dropLinks) {
-        const arrow = new THREE.Mesh(geometry, material);
+        const arrow = new THREE.Mesh(geometry,
+          new THREE.MeshBasicMaterial({ color: colors[link.sourceSurfaceCategory] ?? 0xff8a24,
+            depthTest: true, depthWrite: false }));
         arrow.position.copy(link.departurePosition).lerp(link.landingPosition, 0.5);
         arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
         arrow.name = `NavMesh_DropLinkArrow_${link.id}`;
@@ -705,10 +857,13 @@ export class NavigationManager {
       validDropLinkCount: this.dropLinks.length,
       rejectedDropLinkCount: this.dropLinkRejectedCount,
       dropLinkCandidateCount: this.dropLinkCandidateCount,
+      dropLinkStatsByCategory: structuredClone(this.dropLinkStatsByCategory),
       maxDropHeight: this.dropLinkConfig.enabled ? this.dropLinkConfig.maxDropHeight : null,
       dropLinks: this.dropLinks.map(link => ({
         id: link.id,
         startPosition: link.startPosition.toArray(),
+        physicalEdgePosition: link.physicalEdgePosition?.toArray?.() ?? null,
+        physicalEdgeNormal: link.physicalEdgeNormal?.toArray?.() ?? null,
         departurePosition: link.departurePosition.toArray(),
         landingPosition: link.landingPosition.toArray(),
         destinationSurface: link.destinationSurface,
@@ -716,6 +871,7 @@ export class NavigationManager {
         traversalType: link.traversalType,
         traversalDirection: link.traversalDirection,
         traversalCost: link.traversalCost,
+        sourceSurfaceCategory: link.sourceSurfaceCategory,
         sourceTriangle: link.fromTriangle,
         destinationTriangle: link.toTriangle,
       })),

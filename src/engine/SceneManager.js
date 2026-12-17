@@ -67,11 +67,10 @@ export class SceneManager {
     this.sun.shadow.camera.right = d;
     this.sun.shadow.camera.top = d;
     this.sun.shadow.camera.bottom = -d;
-    // Three adds bias to the receiver depth comparison. Keep this positive and
-    // small: a negative value deepens self-shadowing on thin GLB surfaces and
-    // produces the acne/striping seen on the Level 13 door.
-    this.sun.shadow.bias = shadowDiagnostic === 'shadow-bias' ? 0.0005 : 0.0002;
-    this.sun.shadow.normalBias = shadowDiagnostic === 'shadow-normal-bias' ? 0.05 : 0.025;
+    // The diagnostic query modes intentionally override these defaults for comparison.
+    this.sun.shadow.bias = shadowDiagnostic === 'shadow-bias' ? 0.0005 : -0.0005;
+    this.sun.shadow.normalBias = shadowDiagnostic === 'shadow-normal-bias' ? 0.05 : 0.02;
+    this.sun.shadow.radius = 2.5;
     this.scene.add(this.sun);
     this.renderer.setShadowLight?.(this.sun);
 

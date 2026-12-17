@@ -121,7 +121,7 @@ export const PLAYER_SETTING_OPTIONS = [
 export const API_DOCS = [
   {
     label: 'createDrone', kind: 'Function', detail: 'Create a wandering DroneA',
-    doc: 'createDrone(options?)\n\nCreates a student DroneA in its default wander mode. The default position is 5 units in front of the camera. chase and capture default to false. attack is stored for a future phase. range controls the horizontal wander radius from its fixed starting point and defaults to 10. patrolSpeed and chaseSpeed set movement speed in world units per second; defaults are 2 and 3.5. Maximum 10 student-created Drones per level.\n\nExample:\nconst drone = createDrone({ position: [0, 2, 5] });\ndrone.chase = true;\ndrone.destroy();',
+    doc: 'createDrone(options?)\n\nCreates a student DroneA in its default wander mode. The default position is 5 units in front of you. chase and capture default to false. attack is stored for a future phase. range controls the horizontal wander radius from its fixed starting point and defaults to 10. patrolSpeed and chaseSpeed set movement speed in world units per second; defaults are 2 and 3. You can create up to 30 Drones and 50 NPCs total in a level.\n\nExample:\nconst drone = createDrone({ position: [0, 2, 5] });\ndrone.chase = true;\ndrone.destroy();',
     options: [
       optionField('position', '[x, y, z]', 'Where to put the Drone. Skip to use a point in front of the camera.', { example: '[10, 2, 5]' }),
       optionField('chase', 'true or false', 'Allow the Drone to chase when detection behavior is enabled. Default false.', { example: 'false' }),
@@ -132,6 +132,20 @@ export const API_DOCS = [
       optionField('range', 'a number 0 or greater', 'Horizontal wander radius from the Drone’s fixed starting point. Default 10; 0 disables wandering translation.', { example: '10' }),
     ],
     completion: call('createDrone', 'createDrone({\n\tposition: [0, 2, 5],\n\tchase: false,\n\tattack: false,\n\tcapture: false,\n\trange: 10\n})', undefined, { currentDronePositionAtAccept: true }),
+  },
+  {
+    label: 'createHorse', kind: 'Function', detail: 'Create a wandering Horse NPC',
+    doc: 'createHorse(options?)\n\nCreates a Horse at a fixed half-size (50% of its imported model). With no options, it appears on nearby ground about 5 units in front of you. chase enables detection and pursuit and defaults to false. patrolSpeed defaults to 2 (0–10); chaseSpeed defaults to 6 and is higher than patrolSpeed (0–15). Speed settings are readable and writable while the Horse is active. Horses use ground navigation and do not attack. You can create up to 30 Horses and 50 NPCs total in a level.\n\nExample:\nconst horse = createHorse({ chase: true, patrolSpeed: 2, chaseSpeed: 6 });\nhorse.chaseSpeed = 8;\nhorse.destroy();',
+    options: [
+      optionField('position', '[x, y, z]', 'Where to put the Horse. Nearby ground is found automatically; a point well above the ground falls under gravity.', { example: '[0, 0, 5]' }),
+      optionField('rotation', '[0, y, 0] degrees', 'Initial heading around Y. The Horse faces local +Z and stays upright.', { example: '[0, 90, 0]' }),
+      optionField('chase', 'true or false', 'Enable player detection and pursuit at creation. Default false.', { example: 'true' }),
+      optionField('patrolSpeed', 'a number from 0 to 10', 'Wandering and patrol speed in world units per second. Default 2.', { example: '2' }),
+      optionField('chaseSpeed', 'a number from 0 to 15', 'Pursuit speed in world units per second. Defaults to 6, above patrolSpeed.', { example: '6' }),
+      optionField('name', 'text', 'A name for this Horse.', { example: '"Clover"' }),
+      optionField('duration', 'a number', 'How many seconds the Horse stays before disappearing.', { example: '20' }),
+    ],
+    completion: call('createHorse', 'createHorse()'),
   },
   {
     label: 'createWaypoint', kind: 'Function', detail: 'Create a waypoint route',
@@ -284,8 +298,9 @@ export const API_DOCS = [
     options: SHAPE_OPTIONS,
     completion: call(
       'createCake',
-      'createCake()',
-      'createCake()'
+      'createCake({scale: ${1:1}})',
+      undefined,
+      { basic: 'createCake({scale: ${1:1}})' }
     ),
   },
   {
@@ -453,12 +468,14 @@ export const KEYWORD_DOCS = [
 
 /** Object member completions (shown after cube.) */
 export const MEMBER_DOCS = [
-  { label: 'chase', kind: 'Property', detail: 'Allow DroneA to chase the Player', doc: 'drone.chase\n\nReadable and writable. Defaults to false.', completion: ident('chase', 'chase = ${1:true}') },
+  { label: 'chase', kind: 'Property', detail: 'Allow this NPC to pursue the Player', doc: 'chase\n\nReadable and writable. Defaults to false. Drones and Horses detect and pursue the Player using their species-specific movement.', completion: ident('chase', 'chase = ${1:true}') },
+  { label: 'patrolSpeed', kind: 'Property', detail: 'Horse wandering and patrol speed', doc: 'horse.patrolSpeed\n\nReadable and writable. World units per second, from 0 to 10. Defaults to 2; changes apply during the current activity.', completion: ident('patrolSpeed', 'patrolSpeed = ${1:2}') },
+  { label: 'chaseSpeed', kind: 'Property', detail: 'Horse player pursuit speed', doc: 'horse.chaseSpeed\n\nReadable and writable. World units per second, from 0 to 15. Defaults to 6, above patrolSpeed. Distant pursuit uses this speed; close approach eases toward patrolSpeed.', completion: ident('chaseSpeed', 'chaseSpeed = ${1:6}') },
   { label: 'attack', kind: 'Property', detail: 'Reserved Drone behavior setting', doc: 'drone.attack\n\nReadable and writable boolean reserved for future combat behavior. It currently has no gameplay effect.', completion: ident('attack', 'attack = ${1:false}') },
   { label: 'capture', kind: 'Property', detail: 'Enable the existing caught behavior', doc: 'drone.capture\n\nReadable and writable. Defaults to false. When true, uses DroneA detection and caught behavior.', completion: ident('capture', 'capture = ${1:true}') },
   { label: 'range', kind: 'Property', detail: 'Drone wander radius', doc: 'drone.range\n\nReadable and writable nonnegative number. Defaults to 10 world units and controls the wander boundary around the Drone’s fixed starting point.', completion: ident('range', 'range = ${1:10}') },
   { label: 'movementMode', kind: 'Property', detail: 'Current Drone movement mode', doc: 'drone.movementMode\n\nRead-only. Returns "wander" or "waypoint". Use followWaypoint() or wander() to change the mode.', completion: ident('movementMode') },
-  { label: 'followWaypoint', kind: 'Method', detail: 'Follow a waypoint route', doc: 'drone.followWaypoint(patrol)\n\nMakes this Drone follow the ordered points in a waypoint system created with createWaypoint(). Each Drone follows the route independently.', completion: call('followWaypoint', 'followWaypoint(${1:patrol})') },
+  { label: 'followWaypoint', kind: 'Method', detail: 'Follow a waypoint route', doc: 'followWaypoint(patrol, idleFrequency?)\n\nMakes a Horse or Drone follow the ordered points in a waypoint system created with createWaypoint(). idleFrequency is a number from 0 (never stop) to 100 (frequent, longer rests).', completion: call('followWaypoint', 'followWaypoint(${1:patrol}, ${2:0})') },
   { label: 'wander', kind: 'Method', detail: 'Switch this Drone to Wander mode', doc: 'drone.wander(resetOrigin?)\n\nResumes wandering around the Drone’s established starting area. Pass true to set a new wander origin when the Drone is safely on the ground.', completion: call('wander', 'wander(${1:false})') },
   { label: 'destroy', kind: 'Method', detail: 'Remove this object', doc: 'destroy()\n\nRemoves this object and releases the resources it owns.', completion: call('destroy', 'destroy()') },
   { label: 'x', kind: 'Property', detail: 'X coordinate or component', doc: 'point.x\n\nReads or changes the horizontal X component.', completion: ident('x') },

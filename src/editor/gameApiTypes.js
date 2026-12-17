@@ -165,8 +165,11 @@ interface StudentDrone {
   range: number;
   /** Current autonomous mode. Read-only; use followWaypoint() or wander() to change it. */
   readonly movementMode: "wander" | "waypoint";
-  /** Follow a waypoint system created with createWaypoint(). */
-  followWaypoint(patrol: WaypointSystem): this;
+  /**
+   * Follow a waypoint system created with createWaypoint().
+   * @param idleFrequency Controls how often and how long the Drone rests, from 0 to 100.
+   */
+  followWaypoint(patrol: WaypointSystem, idleFrequency?: number): this;
   /** Resume wandering around the established origin. Pass true to request a new origin. */
   wander(resetOrigin?: boolean): this;
   destroy(): void;
@@ -181,6 +184,43 @@ interface DroneOptions {
   patrolSpeed?: number;
   /** Chase speed in world units per second. Default 3.5. */
   chaseSpeed?: number;
+}
+
+/** A student-safe handle for a physically grounded Horse NPC. */
+interface StudentHorse {
+  readonly name: string;
+  /** Current world position in [x, y, z] component form. */
+  readonly position: Point3;
+  /** Enable player detection and ground navigation pursuit. Defaults to false. */
+  chase: boolean;
+  /** Current wandering or waypoint speed in world units per second (0–10). */
+  patrolSpeed: number;
+  /** Current pursuit speed in world units per second (0–15). */
+  chaseSpeed: number;
+  /** Give the Horse a physical impulse. */
+  move(direction: [number, number, number], force: number): this;
+  /**
+   * Follow a waypoint route, resting more often as idleFrequency rises from 0 to 100.
+   * @param idleFrequency Controls how often and how long the Horse rests, from 0 to 100.
+   */
+  followWaypoint(patrol: WaypointSystem, idleFrequency?: number): this;
+  /** Remove this Horse and its physics body. */
+  destroy(): void;
+}
+interface HorseOptions {
+  /** Position in the world. Omit to spawn on nearby ground about 5 units ahead. */
+  position?: [number, number, number] | number[] | Point3;
+  /** Initial Y heading in degrees. Local +Z is forward; pitch and roll are fixed. */
+  rotation?: [number, number, number];
+  /** Enable detection and pursuit when the Horse is created. Defaults to false. */
+  chase?: boolean;
+  /** Patrol and wandering speed. Defaults to 2; allowed range 0–10. */
+  patrolSpeed?: number;
+  /** Pursuit speed. Defaults above patrolSpeed (normally 6); allowed range 0–15. */
+  chaseSpeed?: number;
+  name?: string;
+  /** Seconds before automatic removal. */
+  duration?: number;
 }
 
 interface Player extends GameObjectLike {
@@ -245,6 +285,7 @@ declare function createCake(options?: ShapeOptions): GameObject;
 /** Create a visible route whose points are checked against the active NavMesh. */
 declare function createWaypoint(): WaypointSystem;
 declare function createDrone(options?: DroneOptions): StudentDrone | null;
+declare function createHorse(options?: HorseOptions): StudentHorse | null;
 /** Gets the red door in this level, or null if there isn't one. */
 declare function findDoorRed(): Door | null;
 declare function findDoorGreen(): Door | null;

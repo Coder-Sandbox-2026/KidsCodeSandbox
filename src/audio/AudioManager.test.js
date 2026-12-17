@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as nodeModule from 'node:module';
+import * as THREE from 'three';
 
 let hook;
 if (nodeModule.registerHooks) {
@@ -35,6 +36,7 @@ function fakeAudioContext() {
         gain: {
           value: 1, events: [],
           setValueAtTime(value, time) { this.value = value; this.events.push(['set', value, time]); },
+          setTargetAtTime(value, time, constant) { this.value = value; this.events.push(['target', value, time, constant]); },
           linearRampToValueAtTime(value, time) { this.value = value; this.events.push(['ramp', value, time]); },
           cancelScheduledValues(time) { this.events.push(['cancel', time]); },
         },
@@ -47,12 +49,17 @@ function fakeAudioContext() {
     createBufferSource() {
       const source = {
         connections: [], started: false, stopAt: null, disconnected: false,
+        detune: { value: 0, setValueAtTime(value) { this.value = value; }, setTargetAtTime(value) { this.value = value; } },
+        playbackRate: { value: 1, setValueAtTime(value) { this.value = value; }, setTargetAtTime(value) { this.value = value; } },
         connect(target) { this.connections.push(target); },
         disconnect() { this.disconnected = true; },
         start() { this.started = true; },
         stop(when) { this.stopAt = when ?? context.currentTime; queueMicrotask(() => this.onended?.()); },
       };
       sources.push(source); return source;
+    },
+    createPanner() {
+      return { connect() {}, disconnect() {}, setPosition() {}, setOrientation() {}, panningModel: 'equalpower' };
     },
     resume() { resumeCalls++; this.state = 'running'; return Promise.resolve(); },
     decodeAudioData(bytes) { decodeCalls++; return Promise.resolve({ byteLength: bytes.byteLength, decoded: true }); },
@@ -96,6 +103,71 @@ test('same-frame owners share one decoded buffer and one non-positional looping 
   assert.equal(audio.manager._explosionChargingVoices.size, 1);
   audio.manager.releaseExplosionCharging('owner:9');
   assert.equal(audio.manager._explosionChargingVoices.size, 0);
+});
+
+test('NPC positional one-shots prioritize nearby owners, cap voices at four, and repeat only while active', async () => {
+  const { manager } = makeAudio();
+  manager.registerNPCPositionalSound('horse-tornado', 'horse.ogg');
+  await flush();
+  const config = { name: 'horse-tornado', intervalMin: 2, intervalMax: 5, volume: 0.65,
+    refDistance: 2, maxDistance: 15, rolloffFactor: 1.5 };
+  const owners = [12, 3, 9, 6, 4].map((x, index) => {
+    const root = new THREE.Group(); root.position.x = x;
+    return { owner: { index }, root };
+  });
+  for (const item of owners) manager.updateNPCPositionalSound(item.owner, item.root, true, 1 / 60, config);
+  manager.update(1 / 60, { position: new THREE.Vector3() });
+
+  assert.equal(manager._npcSoundVoices.length, 4, JSON.stringify(manager._npcSoundVoices.map(v => ({ active: !!v.state, playing: v.source.isPlaying }))));
+  assert.equal(manager._npcSoundVoices.filter(voice => voice.state).length, 4, JSON.stringify(manager._npcSoundVoices.map(v => ({ active: !!v.state, playing: v.source.isPlaying }))));
+  const nearest = owners.find(item => item.root.position.x === 3);
+  const nearestState = manager._npcSoundStates.get(nearest.owner);
+  assert.ok(nearestState.voice, 'closest audible Horse receives a voice first');
+  assert.equal(nearestState.voice.source.parent, nearest.root, 'positional source follows the Horse root');
+
+  const originalRandom = Math.random;
+  Math.random = () => 0.5;
+  try {
+    const voice = nearestState.voice;
+    voice.source.source.onended();
+    assert.equal(nearestState.voice, null);
+    assert.equal(nearestState.remaining, 3.5, 'repeat delay begins after playback and is randomized within 2-5 seconds');
+    for (const item of owners) manager.updateNPCPositionalSound(item.owner, item.root, true, 3.6, config);
+    manager.update(3.6, { position: new THREE.Vector3() });
+    assert.ok(nearestState.voice, 'sound repeats after its simulation timer elapses');
+
+    manager.releaseNPCPositionalSound(nearest.owner);
+    const playingVoice = nearestState.voice;
+    playingVoice.source.source.onended();
+    assert.equal(manager._npcSoundStates.has(nearest.owner), false, 'released owner has no delayed playback state');
+  } finally { Math.random = originalRandom; }
+
+  for (const item of owners) manager.releaseNPCPositionalSound(item.owner);
+  manager.stopTransientAudio();
+});
+
+test('looping VFX audio pools positional voices, prioritizes four sources, and releases expired owners', async () => {
+  const audio = makeAudio();
+  const scene = new THREE.Scene();
+  audio.manager.listenerScene = scene;
+  audio.manager._buffers.set('loop-tornado', { duration: 1, decoded: true });
+  audio.manager._buffers.set('loop-thunderbolt', { duration: 1, decoded: true });
+  for (let i = 0; i < 5; i++) {
+    audio.manager.setLoopingPositionalSound(`tornado:${i}`, 'tornado', new THREE.Vector3(i + 1, 0, 0));
+  }
+  audio.manager._updateLoopingPositionalAudio(new THREE.Vector3(), 0.1);
+  const pool = audio.manager._loopAudioPools.get('tornado');
+  assert.equal(pool.length, 4);
+  assert.equal(pool.filter(voice => voice.record).length, 4);
+  assert.ok(pool.every(voice => voice.source.panner.panningModel === 'HRTF'));
+  assert.ok(pool.every(voice => voice.source.parent === scene));
+  const far = audio.manager._loopAudioRecords.get('tornado:4');
+  assert.equal(far.source, null);
+  audio.manager.releaseLoopingPositionalSound('tornado:0');
+  audio.manager._updateLoopingPositionalAudio(new THREE.Vector3(), 0.3);
+  assert.equal(audio.manager._loopAudioRecords.get('tornado:4').source !== null, true);
+  audio.manager.stopTransientAudio();
+  assert.equal(scene.children.some(child => child.isPositionalAudio), false);
 });
 
 test('staggered groups support four voices and fifth replaces oldest without restarting it', async () => {

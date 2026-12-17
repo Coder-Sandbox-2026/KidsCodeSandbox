@@ -43,6 +43,7 @@ pnpm-debug.log*
 / $_
 /FETCH_HEAD
 /git
+/ChallengeLevel15.glb
 
 # Development-only imported stage fixtures. Keep local copies, but do not commit them.
 /src/assets/Levels/First Person/drone_test.gltf

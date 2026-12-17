@@ -27,6 +27,18 @@ html, body {
   margin-left: auto;
 }
 .toolbar-actions { gap: 6px; }
+.music-dropdown { position: relative; }
+.music-menu {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 80;
+  width: min(280px, calc(100vw - 20px)); padding: 14px; border-radius: 10px;
+  background: #313244; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  display: flex; flex-direction: column; gap: 10px; user-select: text;
+}
+.music-menu h2 { margin: 0; font-size: 16px; }
+.music-menu label { font-size: 13px; color: #cdd6f4; }
+.music-menu select { width: 100%; padding: 8px; border: 1px solid #585b70; border-radius: 6px; background: #1e1e2e; color: #cdd6f4; }
+.music-menu .music-mute { display: flex; align-items: center; gap: 8px; }
+.music-menu .tb-btn { text-align: center; }
 
 /* Mode navigation */
 .mode-label {
@@ -466,6 +478,11 @@ html, body {
 .player-caught-red-overlay {
   position: absolute; inset: 0; z-index: 40;
   background: #d20f39; opacity: 0; pointer-events: none;
+}
+.drone-laser-damage-overlay {
+  position: fixed; inset: 0; z-index: 10001;
+  background: radial-gradient(ellipse at center, transparent 36%, rgba(196, 0, 24, .86) 100%);
+  opacity: 0; pointer-events: none;
 }
 .success-flash {
   position: fixed; inset: 0; z-index: 10000;

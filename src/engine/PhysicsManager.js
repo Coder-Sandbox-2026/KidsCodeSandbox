@@ -11,8 +11,10 @@
  *               treats them like the fixed walls used by authored COL_.
  */
 import * as THREE from 'three';
+
 import RAPIER from '@dimforge/rapier3d-compat';
 import { CharacterCollisionSystem } from './CharacterCollisionSystem.js';
+import { WORLD_COLLISION_GROUPS } from './CollisionGroups.js';
 
 export class PhysicsManager {
   constructor() {
@@ -56,19 +58,21 @@ export class PhysicsManager {
     const body = this.world.createRigidBody(bodyDesc);
     const colliderDesc = this.RAPIER.ColliderDesc.cuboid(hx, hy, hz)
       .setFriction(0.9)
-      .setFrictionCombineRule(this.RAPIER.CoefficientCombineRule.Max);
+      .setFrictionCombineRule(this.RAPIER.CoefficientCombineRule.Max)
+      .setCollisionGroups(WORLD_COLLISION_GROUPS);
     this.world.createCollider(colliderDesc, body);
     return body;
   }
 
-  _createColliderOnBody(body, colliderDesc, { sensor = false, friction, restitution } = {}) {
+  _createColliderOnBody(body, colliderDesc, { sensor = false, friction, frictionCombineRule, restitution } = {}) {
     if (sensor) colliderDesc.setSensor(true);
     if (friction !== undefined) {
       colliderDesc
         .setFriction(friction)
-        .setFrictionCombineRule(this.RAPIER.CoefficientCombineRule.Max);
+        .setFrictionCombineRule(frictionCombineRule ?? this.RAPIER.CoefficientCombineRule.Max);
     }
     if (restitution !== undefined) colliderDesc.setRestitution(restitution);
+    colliderDesc.setCollisionGroups?.(WORLD_COLLISION_GROUPS);
     const col = this.world.createCollider(colliderDesc, body);
     this._enableGameplayCollisions(col);
     return col;
@@ -93,6 +97,10 @@ export class PhysicsManager {
       .setLinearDamping(linearDamping)
       .setAngularDamping(angularDamping)
       .setCanSleep(true);
+    if (Array.isArray(opts.enabledRotations) && bodyDesc.enabledRotations) {
+      bodyDesc.enabledRotations(...opts.enabledRotations.map(Boolean));
+    }
+    if (bodyDesc.setCcdEnabled) bodyDesc.setCcdEnabled(Boolean(opts.ccd));
     const body = this.world.createRigidBody(bodyDesc);
 
     if (opts.mass !== undefined) body.setAdditionalMass(opts.mass);
@@ -104,6 +112,7 @@ export class PhysicsManager {
     const first = this._createColliderOnBody(body, colliderDesc, {
       sensor: false,
       friction,
+      frictionCombineRule: opts.frictionCombineRule,
       restitution,
     });
     colliders.push(first);
@@ -113,6 +122,7 @@ export class PhysicsManager {
       const col = this._createColliderOnBody(body, extra.desc, {
         sensor: !!extra.sensor,
         friction,
+        frictionCombineRule: opts.frictionCombineRule,
         restitution,
       });
       colliders.push(col);

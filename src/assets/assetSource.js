@@ -21,11 +21,14 @@ import droneImage2Url from './model/Drones/Image_2.ktx2?url';
 import droneImage1PngUrl from './model/Drones/Image_1.png?url';
 import droneImage2PngUrl from './model/Drones/Image_2.png?url';
 import droneTexturePngUrl from './model/Drones/drone_texture.png?url';
+import horseUrl from './model/Horse/horse.gltf?url';
+import horseBinUrl from './model/Horse/horse.bin?url';
 
 export {
   goldCoinUrl, cakeUrl, goldStarUrl, redKeyUrl, greenKeyUrl, yellowKeyUrl, blueKeyUrl,
   platformerTextureUrl, droneAUrl, droneABinUrl, droneTextureUrl, droneImage1Url, droneImage2Url,
   droneImage1PngUrl, droneImage2PngUrl, droneTexturePngUrl,
+  horseUrl, horseBinUrl,
 };
 
 /** Copied from public/basis/ next to the page (dev, dist, GitHub Pages). */

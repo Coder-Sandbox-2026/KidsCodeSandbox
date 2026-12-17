@@ -7,6 +7,8 @@
 import * as THREE from 'three';
 
 const PUSH_ACCEL = 12;
+const GROUND_NPC_PUSH_ACCEL = 2.4;
+const GROUND_NPC_MAX_PUSH_SPEED = 0.65;
 const SWIM_SPEED_SCALE = 0.65;
 const SWIM_ENTER_DEPTH = 0.15;
 const SWIM_EXIT_MARGIN = 0.25;
@@ -377,12 +379,16 @@ export class FirstPersonMovementController {
 
       const objVel = hitBody.linvel();
       const objAlong = objVel.x * px + objVel.z * pz;
-      const targetAlong = walkSpeed * into;
+      const groundNpc = hitBody._isGroundNPC === true;
+      const targetAlong = groundNpc
+        ? Math.min(GROUND_NPC_MAX_PUSH_SPEED, walkSpeed * into)
+        : walkSpeed * into;
       const deltaV = targetAlong - objAlong;
       if (deltaV <= 0) continue;
 
       const mass = Math.max(hitBody.mass(), 0.2);
-      const impulse = mass * deltaV * Math.min(1, PUSH_ACCEL * dt);
+      const acceleration = groundNpc ? GROUND_NPC_PUSH_ACCEL : PUSH_ACCEL;
+      const impulse = mass * Math.min(deltaV, acceleration * dt);
 
       hitBody.applyImpulse({ x: px * impulse, y: 0, z: pz * impulse }, true);
 

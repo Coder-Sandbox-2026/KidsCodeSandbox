@@ -16,6 +16,7 @@ import { AudioManager } from '../audio/AudioManager.js';
 import { CHALLENGE_LEVEL_CONFIG } from '../challenges/challengeLevelConfig.js';
 import { prepareChallengeLevel13 } from './ChallengeLevel13.js';
 import { prepareImportedStageLevels } from './ImportedStageLevels.js';
+import { prepareLevel15NavMesh } from './Level15NavMeshAsset.js';
 import { updateGoldStars, clearGoldStars } from '../api/GoldStar.js';
 import * as THREE from 'three';
 import { appSettings } from '../settings/appSettings.js';
@@ -24,6 +25,10 @@ import { createModelFactories } from '../api/ModelFactory.js';
 import { isAccessibleLevelId } from '../config/levelAccess.js';
 import { Snowfall } from './Snowfall.js';
 import { StudentDroneManager } from './StudentDroneManager.js';
+import { StudentHorseManager } from './StudentHorseManager.js';
+import { StudentNPCRegistry } from './StudentNPCRegistry.js';
+import { NPCNavigationDiagnostics } from './NPCNavigationDiagnostics.js';
+import { DroneLaserSystem } from './DroneLaserSystem.js';
 
 export class GameEngine {
   constructor(container, { fpsDebug = false } = {}) {
@@ -35,6 +40,9 @@ export class GameEngine {
     this.runs = new RunLifecycle();
     this.audio = new AudioManager();
     this.studentDrones = null;
+    this.studentHorses = null;
+    this.studentNPCRegistry = null;
+    this.npcNavigationDiagnostics = new NPCNavigationDiagnostics();
 
     // Subsystems (initialized in init())
     this.renderer = null;
@@ -47,6 +55,7 @@ export class GameEngine {
     this.levelId = 'default';
     this.environmentResources = new EnvironmentResources();
     this.vfx = null;
+    this.droneLasers = null;
     this.snowfall = null;
     this.caughtSequence = null;
     this.characterCollisionDiagnosticsElement = null;
@@ -98,11 +107,14 @@ export class GameEngine {
       this.modelLoadError = err;
       console.warn('[models] Could not load 3D models from src/assets:', err);
     }
+    this.studentNPCRegistry = new StudentNPCRegistry();
     this.studentDrones = new StudentDroneManager(this);
+    this.studentHorses = new StudentHorseManager(this);
 
     // Authored stages are prepared once; selecting/resetting them remains synchronous.
     await prepareChallengeLevel13({ modelLoader: this.models });
     await prepareImportedStageLevels({ modelLoader: this.models });
+    await prepareLevel15NavMesh();
 
     // Player is a first-class actor (movement + camera are swappable controllers)
     this.player = new Player(this.sceneManager.camera, this.physics);
@@ -118,6 +130,7 @@ export class GameEngine {
     // Visual effects (ember explosion, ThunderBolt, Tornado, …)
     this.vfx = new VFXManager(this);
     await this.vfx.ready;
+    this.droneLasers = new DroneLaserSystem(this);
 
     // Crosshair
     const ch = document.createElement('div');
@@ -263,6 +276,7 @@ export class GameEngine {
     // objects do not implement this optional hook.
     this.level?.updateBeforePhysics?.(dt);
     this.player.update(dt);
+    this.studentHorses?.updateBeforePhysics(dt);
     // Apply Tornado forces while Rapier still represents the previous pose,
     // so these impulses participate in this frame's world step.
     this.vfx?.updatePhysics(Math.min(dt, 1 / 30));
@@ -276,8 +290,12 @@ export class GameEngine {
 
     this.waypointManager?.update(dt);
     this.studentDrones?.update(dt);
+    this.studentHorses?.update(dt);
+    this.npcNavigationDiagnostics.snapshot([['horse', this.studentHorses], ['drone', this.studentDrones]], dt);
     this.vfx?.update(dt);
     this.level?.update?.(dt, frameId);
+    // Fire only after DroneController has updated body yaw and head pitch.
+    this.droneLasers?.update(dt);
     this.caughtSequence?.update?.(dt);
     this.audio.update(dt, this.player, this.camera);
     this.snowfall?.update(dt);
@@ -440,6 +458,8 @@ export class GameEngine {
     clearGoldStars(this);
     this.waypointManager?.clear();
     this.studentDrones?.clear();
+    this.studentHorses?.clear();
+    this.droneLasers?.clear();
     const roots = [...this.userMeshes];
     const retained = [];
     for (const obj of roots) {
@@ -473,6 +493,12 @@ export class GameEngine {
     this.waypointManager = null;
     this.studentDrones?.dispose();
     this.studentDrones = null;
+    this.studentHorses?.dispose();
+    this.studentHorses = null;
+    this.studentNPCRegistry?.clear();
+    this.studentNPCRegistry = null;
+    this.droneLasers?.dispose();
+    this.droneLasers = null;
     this.level?.clear?.();
     this.player?.dispose?.();
     this.characterCollisionSystem?.clear?.();
@@ -532,8 +558,14 @@ export class GameEngine {
   stop() {
     this.audio.stopSfx();
     this.vfx?.clear();
-    this.running = false;
+    this.pause();
     this.userUpdateCallbacks = [];
+  }
+
+  /** Pause gameplay without disposing student objects, effects, or run callbacks. */
+  pause() {
+    this.running = false;
+    this.audio?.pauseGameplayAudio?.();
     this.player?.setEnabled(false);
     if (this._animId) {
       cancelAnimationFrame(this._animId);
@@ -542,6 +574,7 @@ export class GameEngine {
   }
 
   resume() {
+    this.audio?.resumeGameplayAudio?.();
     this.player?.setEnabled(true);
     if (this.running && this._animId) return;
     this.running = true;

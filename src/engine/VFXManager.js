@@ -350,6 +350,7 @@ export class VFXManager {
         if (!record.visual) { this._cancelGameplayRecord(record); return; }
         record.gameplayFinished = true;
         this._gameplayRecords.delete(record.id);
+        this.engine.audio?.releaseLoopingPositionalSound?.(record);
         this._tornadoPhysics.deactivateField(record.visualRecord);
         record.visual.stop?.();
       },
@@ -778,6 +779,7 @@ export class VFXManager {
   _cancelGameplayRecord(record) {
     if (!record || record.cancelled) return;
     record.cancelled = true;
+    this.engine.audio?.releaseLoopingPositionalSound?.(record);
     this._gameplayRecords.delete(record.id);
     this._stopChargingAudio(record);
     if (record.visualRecord) this._removeVisual(record.visualRecord, false, false);
@@ -786,6 +788,7 @@ export class VFXManager {
   _completeGameplayRecord(record) {
     record.gameplayFinished = true;
     this._gameplayRecords.delete(record.id);
+    this.engine.audio?.releaseLoopingPositionalSound?.(record);
   }
 
   _detonateExplosion(record) {
@@ -794,7 +797,8 @@ export class VFXManager {
     record.detonatedAt = this._simulationTime;
     this._recordVfxDebug('detonation-transition', record.visualRecord || { gameplayRecord: record, id: null });
     this._stopChargingAudio(record);
-    applyExplosionBlast(this.engine, record.position, record.radius, record.power);
+    applyExplosionBlast(this.engine, record.position, record.radius, record.power,
+      (body, impulse) => this._notifyHorseReaction(body, impulse, false));
     this.engine.audio?.playSfx('explosion');
     this._completeGameplayRecord(record);
     if (record.visualRecord) {
@@ -804,6 +808,12 @@ export class VFXManager {
     } else {
       this._requestGameplayOnlyExplosionDetonationVisual(record);
     }
+  }
+
+  _notifyHorseReaction(body, impulse, sustained) {
+    const horse = this.engine.studentHorses?.getEntries?.().find(entry =>
+      entry.controller?.body === body);
+    if (horse) this.engine.audio?.playNPCReactionSound?.(horse.gameObject, horse.root, { sustained, cooldown: 1.25 });
   }
 
   _updateGameplay(dt) {
@@ -825,14 +835,16 @@ export class VFXManager {
       const sustainEndsAt = sustainAt + record.duration;
       if (!record.initialImpactDone && record.elapsed >= impactAt) {
         record.initialImpactDone = true;
-        applyRadialImpact(this.engine, record.position, THUNDERBOLT_IMPACT, record.power);
+        applyRadialImpact(this.engine, record.position, THUNDERBOLT_IMPACT, record.power,
+          (body, impulse) => this._notifyHorseReaction(body, impulse, true));
       }
       if (previousElapsed < sustainEndsAt && record.elapsed > sustainAt) {
         const activeDelta = Math.max(0, Math.min(record.elapsed, sustainEndsAt) - Math.max(previousElapsed, sustainAt));
         record.sustainedElapsed += activeDelta;
         if (record.sustainedElapsed >= THUNDERBOLT_IMPACT.pulseInterval - 1e-9) {
           record.sustainedElapsed = 0;
-          applyRadialImpact(this.engine, record.position, THUNDERBOLT_IMPACT, record.power);
+          applyRadialImpact(this.engine, record.position, THUNDERBOLT_IMPACT, record.power,
+            (body, impulse) => this._notifyHorseReaction(body, impulse, true));
         }
       }
       this._updateThunderBoltVisualPriority(record, impactAt, sustainAt, sustainEndsAt);
@@ -886,6 +898,7 @@ export class VFXManager {
       this._tornadoPhysics.removeField(visualRecord);
     }
     if (visualRecord.type === 'tornado' && gameplayRecord) {
+      this.engine.audio?.releaseLoopingPositionalSound?.(gameplayRecord);
       gameplayRecord.gameplayFinished = true;
       this._gameplayRecords.delete(gameplayRecord.id);
       gameplayRecord.visual = null;
@@ -929,6 +942,11 @@ export class VFXManager {
     this._fallbackFrameId += 1;
     const delta = Math.max(0, Number(dt) || 0);
     this._simulationTime += delta;
+    for (const record of this._gameplayRecords.values()) {
+      if (record.type === 'tornado' || record.type === 'thunderbolt') {
+        this.engine.audio?.setLoopingPositionalSound?.(record, record.type, record.position, true, record.paused);
+      }
+    }
     this._updateGameplay(delta);
     const camera = this.engine.camera;
     const effectsAtFrameStart = [...this._effects];

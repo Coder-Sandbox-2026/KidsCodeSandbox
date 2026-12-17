@@ -72,7 +72,7 @@ AppState.setGameType('first-person');
 AppState.setLevel(1);
 
 // ===== Shared Dropdown Helper =====
-const TOOLBAR_DROPDOWN_IDS = ['mode-menu', 'game-type-menu', 'level-menu', 'challenge-level-menu'];
+const TOOLBAR_DROPDOWN_IDS = ['mode-menu', 'game-type-menu', 'level-menu', 'challenge-level-menu', 'music-menu'];
 
 let _openDropdownMenu = null; // tracks which menu is currently open (null = none)
 
@@ -80,7 +80,10 @@ function closeAllToolbarDropdowns(exceptId = null) {
   TOOLBAR_DROPDOWN_IDS.forEach(id => {
     if (id !== exceptId) {
       const m = document.getElementById(id);
-      if (m) m.classList.add('hidden');
+      if (m && !m.classList.contains('hidden')) {
+        m.classList.add('hidden');
+        if (id === 'music-menu') document.dispatchEvent(new Event('music-menu-closed'));
+      }
     }
   });
 }
@@ -150,8 +153,10 @@ document.getElementById('btn-challenge-level').addEventListener('click', (e) => 
 // Outside-click: close all open dropdown menus (but not the one being opened by its button)
 document.addEventListener('click', (e) => {
   if (_openDropdownMenu && !_openDropdownMenu.contains(e.target)) {
+    const wasMusicMenu = _openDropdownMenu.id === 'music-menu';
     _openDropdownMenu.classList.add('hidden');
     _openDropdownMenu = null;
+    if (wasMusicMenu) document.dispatchEvent(new Event('music-menu-closed'));
   }
 });
 
@@ -188,6 +193,56 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
 
   // ---- Engine ----
   const engine = new GameEngine(gameContainer, { fpsDebug: true });
+  const musicButton = document.getElementById('btn-music');
+  const musicMenu = document.getElementById('music-menu');
+  const musicTrack = document.getElementById('music-track');
+  const musicPreview = document.getElementById('music-preview');
+  const musicMute = document.getElementById('music-mute');
+  const preferredMusic = appSettings.get('backgroundMusic');
+  musicTrack.replaceChildren(...[
+    new Option('Automatic (level default)', 'auto'),
+    ...Object.keys(engine.audio.tracks).sort().map(name => new Option(name, name)),
+  ]);
+  musicTrack.value = engine.audio.tracks[preferredMusic] ? preferredMusic : 'auto';
+  engine.audio.preferredMusic = musicTrack.value === 'auto' ? null : musicTrack.value;
+  musicMute.checked = appSettings.get('muteBackgroundMusic') === 'on';
+  engine.audio.setMusicMuted(musicMute.checked);
+  appSettings.subscribe((values, key) => {
+    if (key === 'backgroundMusic') {
+      const name = engine.audio.tracks[values.backgroundMusic] ? values.backgroundMusic : null;
+      engine.audio.setPreferredMusic(name);
+      if (!name) engine.audio.playMusicForLevel(engine.levelId);
+      musicTrack.value = name || 'auto';
+      musicPreview.textContent = 'Preview Track';
+    }
+    if (key === 'muteBackgroundMusic') {
+      musicMute.checked = values.muteBackgroundMusic === 'on';
+      engine.audio.setMusicMuted(musicMute.checked);
+    }
+  });
+  musicButton.addEventListener('click', event => {
+    event.stopPropagation();
+    const opening = musicMenu.classList.contains('hidden');
+    closeAllToolbarDropdowns(opening ? 'music-menu' : null);
+    musicMenu.classList.toggle('hidden', !opening);
+    musicButton.setAttribute('aria-expanded', String(opening));
+    _openDropdownMenu = opening ? musicMenu : null;
+  });
+  musicTrack.addEventListener('change', () => appSettings.set('backgroundMusic', musicTrack.value));
+  musicMute.addEventListener('change', () => appSettings.set('muteBackgroundMusic', musicMute.checked ? 'on' : 'off'));
+  musicPreview.addEventListener('click', event => {
+    event.stopPropagation();
+    if (engine.audio._musicPreview) {
+      engine.audio.stopMusicPreview(true);
+      musicPreview.textContent = 'Preview Track';
+    } else if (engine.audio.previewMusic(musicTrack.value === 'auto'
+      ? (engine.audio.musicName || 'Track01') : musicTrack.value)) musicPreview.textContent = 'Stop Preview';
+  });
+  musicMenu.addEventListener('keydown', event => event.stopPropagation());
+  document.addEventListener('music-menu-closed', () => {
+    musicButton.setAttribute('aria-expanded', 'false');
+    if (engine.audio.stopMusicPreview(true)) musicPreview.textContent = 'Preview Track';
+  });
   await engine.init();
   // Developer-only ThunderBolt budget controls; intentionally absent from GameAPI/editor completions.
   window.getVFXBudgetStatus = () => engine.vfx?.getVFXBudgetStatus?.() ?? null;
@@ -195,6 +250,20 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
   window.setVFXQualityOverride = (tier) => engine.vfx?.setQualityOverride?.(tier) ?? null;
   window.setTornadoPhysicsDiagnosticsEnabled = (enabled = true) => engine.vfx?.setTornadoPhysicsDiagnosticsEnabled?.(enabled) ?? false;
   window.getTornadoPhysicsDiagnostics = () => engine.vfx?.getTornadoPhysicsDiagnostics?.() ?? null;
+  window.setNPCNavigationDebug = enabled => engine.npcNavigationDiagnostics.setEnabled(enabled);
+  window.getNPCNavigationDiagnostics = () => ({ enabled: engine.npcNavigationDiagnostics.enabled,
+    horses: engine.studentHorses?.getDiagnostics?.() ?? null,
+    drones: engine.studentDrones?.getDiagnostics?.() ?? null,
+    monitored: engine.npcNavigationDiagnostics.snapshot([['horse', engine.studentHorses], ['drone', engine.studentDrones]]) });
+  window.getNPCStallHistory = () => engine.npcNavigationDiagnostics.getHistory();
+  if (import.meta.env.DEV) {
+    window.getStudentHorseDiagnostics = () => engine.studentHorses?.getDiagnostics?.() ?? null;
+    window.setStudentHorseColliderVisualization = enabled => engine.studentHorses?.setColliderVisualization?.(enabled) ?? false;
+    window.setStudentHorseDestination = (id, x, y, z) => engine.studentHorses?.setDestination?.(id, [x, y, z]) ?? null;
+    if (new URLSearchParams(window.location.search).get('horseNPCDebug') === '1') {
+      engine.studentHorses?.setColliderVisualization(true);
+    }
+  }
   window.toggleNavMeshDebug = () => {
     const navigation = engine.level?.navigation;
     if (!navigation) return false;
@@ -219,7 +288,7 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
     const generated = level?.navigationStats;
     return {
       currentLevel: engine.levelId,
-      source: generated ? 'generated' : navigation ? 'imported' : null,
+      source: generated?.source ?? (navigation ? 'imported' : null),
       registered: Boolean(manager.registered),
       debugVisible: Boolean(manager.debugVisible),
       dropLinkDebugVisible: Boolean(manager.dropLinkDebugVisible),
@@ -228,6 +297,7 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
       validDropLinkCount: manager.validDropLinkCount ?? generated?.dropLinkCount ?? 0,
       rejectedDropLinkCount: manager.rejectedDropLinkCount ?? generated?.dropLinkRejectedCount ?? 0,
       dropLinkCandidateCount: manager.dropLinkCandidateCount ?? generated?.dropLinkCandidateCount ?? 0,
+      dropLinkStatsByCategory: manager.dropLinkStatsByCategory ?? generated?.dropLinkStatsByCategory ?? {},
       maxDropHeight: manager.maxDropHeight ?? generated?.maxDropHeight ?? null,
       dropLinks: manager.dropLinks ?? [],
       vertexCount: manager.vertexCount ?? 0,
@@ -376,6 +446,12 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
     if (wasRunning) logToConsole('⏹ Stopped. Press ▶ Run or click the viewport to play.', 'warn');
   }
 
+  function pauseGame() {
+    engine.pause();
+    mobileControls?.setSessionActive(false);
+    updateMusicVolume();
+  }
+
   // ---- Pointer lock ----
   // Clicking the play overlay OR the game container requests pointer lock
   const requestLock = () => {
@@ -404,13 +480,13 @@ const challengeResetBtn = document.getElementById('btn-challenge-reset');
     updateMusicVolume();
     playOverlay.classList.toggle('hidden', locked || waterDebugPointerFree);
     if (!locked && !waterDebugPointerFree) {
-      stopGame({ preserveSuccess: true });
+      pauseGame();
     }
   });
 
   const escapeGameplay = () => {
     if (document.pointerLockElement) document.exitPointerLock();
-    else stopGame({ preserveSuccess: true });
+    else pauseGame();
   };
 
   // ---- Code execution ----

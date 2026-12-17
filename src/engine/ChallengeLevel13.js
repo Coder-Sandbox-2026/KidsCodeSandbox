@@ -6,16 +6,13 @@ import { processGLBStage } from './GLBStageProcessor.js';
 import { cleanupImportedShadows } from './importedShadows.js';
 
 const PLAYER_START_NAME = 'PLAYER_START';
-const stage13Url = new URL('../assets/Levels/First Person/stage13.gltf', import.meta.url).href;
-const stage13FallbackUrl = new URL('../assets/Levels/First Person/stage13.glb', import.meta.url).href;
-const stage13BinUrl = new URL('../assets/Levels/First Person/stage13.bin', import.meta.url).href;
+const stage13Url = new URL('../assets/Levels/First Person/stage13.glb', import.meta.url).href;
 const platformerTextureUrl = new URL('../assets/textures/platformer_texture3.ktx2', import.meta.url).href;
 const floorNormalTextureUrl = new URL('../assets/textures/floor_tiles_20_normal_gl_1k.ktx2', import.meta.url).href;
 const floorBaseColorTextureUrl = new URL('../assets/textures/floor_tiles_20_basecolor_1k.ktx2', import.meta.url).href;
 const floorMetalRoughnessTextureUrl = new URL('../assets/textures/floor_tiles_20_metallic_1k-floor_tiles_20_roughness_1k.ktx2', import.meta.url).href;
 
 const STAGE13_EXTERNAL_RESOURCES = new Map([
-  ['stage13.bin', stage13BinUrl],
   ['textures/platformer_texture3.ktx2', platformerTextureUrl],
   ['textures/floor_tiles_20_normal_gl_1k.ktx2', floorNormalTextureUrl],
   ['textures/floor_tiles_20_basecolor_1k.ktx2', floorBaseColorTextureUrl],
@@ -107,26 +104,15 @@ export async function prepareChallengeLevel13({ modelLoader } = {}) {
   if (stageTemplate || stageLoadError) return;
   const loaderFactory = modelLoader?.createGLTFLoader?.bind(modelLoader)
     ?? (manager => new GLTFLoader(manager));
-  const sources = [
-    { name: 'stage13.gltf', url: stage13Url, manager: stage13LoadingManager() },
-    { name: 'stage13.glb', url: stage13FallbackUrl, manager: new THREE.LoadingManager() },
-  ];
-
-  for (const source of sources) {
-    try {
-      const gltf = await loaderFactory(source.manager).loadAsync(source.url);
-      stageTemplate = gltf.scene;
-      stageTemplate.updateMatrixWorld(true);
-      stageSpawn = extractPlayerSpawn(stageTemplate, 'level-13');
-      return;
-    } catch (error) {
-      stageLoadError = error;
-      if (source === sources[0]) {
-        console.warn('[level-13] Could not load stage13.gltf; trying stage13.glb fallback:', error);
-      }
-    }
+  try {
+    const gltf = await loaderFactory(stage13LoadingManager()).loadAsync(stage13Url);
+    stageTemplate = gltf.scene;
+    stageTemplate.updateMatrixWorld(true);
+    stageSpawn = extractPlayerSpawn(stageTemplate, 'level-13');
+  } catch (error) {
+    stageLoadError = error;
+    console.error('[level-13] Could not load stage13.glb:', stageLoadError);
   }
-  console.error('[level-13] Could not load stage13.gltf or stage13.glb fallback:', stageLoadError);
 }
 
 export class ChallengeLevel13 extends ChallengeLevel1 {
@@ -146,7 +132,7 @@ export class ChallengeLevel13 extends ChallengeLevel1 {
   build() {
     if (this.stageRoot) return;
     if (!stageTemplate) {
-      throw new Error('[level-13] stage13.gltf and stage13.glb fallback are unavailable.', { cause: stageLoadError });
+      throw new Error('[level-13] stage13.glb is unavailable.', { cause: stageLoadError });
     }
 
     this.stageRoot = stageTemplate.clone(true);

@@ -1,0 +1,40 @@
+{
+  "mode": "--production",
+  "output": "src\\vfx\\thunderbolt-vfx\\ThunderBolt.js",
+  "hostThreeVersion": "0.185.1",
+  "hostThreeEntry": "node_modules\\three\\build\\three.cjs",
+  "externalImports": [
+    "three",
+    "three",
+    "three",
+    "three",
+    "three",
+    "three",
+    "three",
+    "three",
+    "three",
+    "three",
+    "three"
+  ],
+  "runtimeBytesBefore": 236990,
+  "candidateBytes": 236990,
+  "candidateGzipBytes": 49245,
+  "candidateSha256": "355be8bfe2fe9fbe4ba1010456e7e386454e268da4a8e0712fb5e10bf05e767b",
+  "applicationBundleJsBytesAtBuild": 76446434,
+  "inputs": [
+    "src/vfx/thunderbolt-vfx/runtime/particles/core/EffectLifecycle.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/export/ParticleLightManager.js",
+    "src/vfx/thunderbolt-vfx/config.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/core/ParticleEffect.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/utilities/texture.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/effects/thunderbolt/lightning.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/effects/thunderbolt/proceduralBeam.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/effects/thunderbolt/sparks.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/effects/thunderbolt/impact.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/utilities/billboards.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/effects/thunderbolt/smoke.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/effects/thunderbolt/ThunderBoltProduction.js",
+    "src/vfx/thunderbolt-vfx/runtime/particles/export/ThunderBoltSystem.js",
+    "src/vfx/thunderbolt-vfx/runtime/index.js"
+  ]
+}
