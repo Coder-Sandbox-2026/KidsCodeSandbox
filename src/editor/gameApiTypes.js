@@ -197,6 +197,16 @@ interface StudentHorse {
   patrolSpeed: number;
   /** Current pursuit speed in world units per second (0–15). */
   chaseSpeed: number;
+  /** Horizontal wander destination radius, default 8; 0 disables wandering. */
+  range: number;
+  /** Configured autonomous mode, independent of temporary pursuit. */
+  readonly movementMode: "wander" | "waypoint" | "idle";
+  /** Resume wandering; true resets origin if safely grounded. */
+  wander(resetOrigin?: boolean): this;
+  /** Set the wander radius in world units. */
+  setWanderRange(distance: number): this;
+  /** Enable wandering or disable it without cancelling patrol or chase. */
+  setWanderMode(enabled: boolean): this;
   /** Give the Horse a physical impulse. */
   move(direction: [number, number, number], force: number): this;
   /**
@@ -208,6 +218,8 @@ interface StudentHorse {
   destroy(): void;
 }
 interface HorseOptions {
+  /** Horizontal wander radius, default 8; 0 disables wandering. */
+  range?: number;
   /** Position in the world. Omit to spawn on nearby ground about 5 units ahead. */
   position?: [number, number, number] | number[] | Point3;
   /** Initial Y heading in degrees. Local +Z is forward; pitch and roll are fixed. */
