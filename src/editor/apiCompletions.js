@@ -146,7 +146,7 @@ export const API_DOCS = [
       optionField('name', 'text', 'A name for this Horse.', { example: '"Clover"' }),
       optionField('duration', 'a number', 'How many seconds the Horse stays before disappearing.', { example: '20' }),
     ],
-    completion: call('createHorse', 'createHorse()'),
+    completion: call('createHorse', 'createHorse({\n\tchase: false,\n\trange: 8\n})'),
   },
   {
     label: 'createWaypoint', kind: 'Function', detail: 'Create a waypoint route',
